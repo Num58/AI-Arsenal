@@ -1,0 +1,34 @@
+# 本地数据与隐私（绝不入库）
+data/
+*.log
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# 构建产物与发布包
+dist/
+build/*.zip
+build/.windows-release-*/
+AI兵器谱.exe
+test-results/
+
+# 工具与编辑器
+.workbuddy/
+.vscode/
+.idea/
+*.swp
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini

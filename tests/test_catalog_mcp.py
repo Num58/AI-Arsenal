@@ -1,0 +1,76 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+import desktop_core as core
+
+
+class CatalogMcpTests(unittest.TestCase):
+    def test_stdio_catalog_and_workspace_install(self):
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            workspace=root/"workspace"
+            workspace.mkdir()
+            skill_dir=root/"source"
+            skill_dir.mkdir()
+            doc=skill_dir/"SKILL.md"
+            doc.write_text("---\nname: review\ndescription: Review drafts\n---\n",encoding="utf-8")
+            (skill_dir/"guide.md").write_text("Extra guide",encoding="utf-8")
+            (skill_dir/".env").write_text("not for copying",encoding="utf-8")
+            rows=[core.validated({"id":"skill","type":"skill","name":"review","source":str(doc),"summary":"检查草稿"}),
+                  core.validated({"id":"role","type":"role","name":"Editor","content":"Edit carefully.\n"}),
+                  core.validated({"id":"workflow","type":"workflow","name":"日报","refs":[
+                      {"id":"","title":"收集信息","note":"整理进展"},{"id":"role","title":"复核","note":"检查完整性"}]})]
+            path=root/"data"/"catalog.json"
+            original=core.save_catalog(core.load_catalog(path),rows,path)
+            expected=doc.read_bytes()
+            skill_dir.rename(root/"original-no-longer-at-listed-path")
+            moved=root/"moved-data"
+            path.parent.rename(moved)
+            path=moved/path.name
+            script=Path(core.__file__).with_name("catalog_mcp.py")
+            def call(name,arguments):
+                return "tools/call",{"name":name,"arguments":arguments}
+            requests=[
+                ("initialize",{"protocolVersion":"2025-11-25"}),
+                ("notifications/initialized",{}),("tools/list",{}),
+                call("catalog_search",{"query":"日报"}),
+                call("catalog_get",{"id":"workflow"}),
+                call("catalog_install",{"id":"skill","client":"codex"}),
+                call("catalog_install",{"id":"role","client":"codex"}),
+                call("catalog_install",{"id":"role","client":"copilot"}),
+                call("catalog_install",{"id":"workflow","client":"copilot"}),
+                call("catalog_install",{"id":"skill","client":"codex"})]
+            def run(items,workspace_flag=True):
+                messages=[]
+                for i,(method,params) in enumerate(items):
+                    entry={"jsonrpc":"2.0","method":method,"params":params}
+                    if not method.startswith("notifications/"):
+                        entry["id"]=i
+                    messages.append(json.dumps(entry))
+                command=[sys.executable,str(script),"--catalog",str(path)]
+                if workspace_flag:
+                    command+=["--workspace",str(workspace)]
+                result=subprocess.run(command,input="\n".join(messages)+"\n",text=True,encoding="utf-8",
+                                      capture_output=True,check=True,timeout=10)
+                return {row["id"]:row["result"] for row in map(json.loads,result.stdout.splitlines())}
+            results=run(requests)
+            body=lambda i:json.loads(results[i]["content"][0]["text"])
+            self.assertEqual(results[0]["protocolVersion"],"2025-11-25")
+            self.assertEqual(len(results[2]["tools"]),3)
+            self.assertEqual(body(3)["entries"][0]["id"],"workflow")
+            self.assertEqual(body(4)["entry"]["refs"][1]["tool"],"Editor")
+            installed=Path(body(5)["installed"])
+            self.assertEqual(installed,workspace/".agents"/"skills"/"review"/"SKILL.md")
+            self.assertTrue((installed.parent/"guide.md").is_file())
+            self.assertFalse((installed.parent/".env").exists())
+            self.assertIn('developer_instructions = "Edit carefully.',Path(body(6)["installed"]).read_text(encoding="utf-8"))
+            self.assertIn("Edit carefully.",Path(body(7)["installed"]).read_text(encoding="utf-8"))
+            self.assertIn("## 1. 收集信息",Path(body(8)["installed"]).read_text(encoding="utf-8"))
+            self.assertTrue(results[9]["isError"])
+            self.assertEqual(installed.read_bytes(),expected)
+            self.assertEqual(core.load_catalog(path),original)
+            self.assertTrue(run([requests[5]],workspace_flag=False)[0]["isError"])
