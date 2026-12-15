@@ -121,7 +121,7 @@ class DirectoryImportTests(unittest.TestCase):
 
     def test_nested_project_keeps_default_host_and_separate_unverified_launch_options(self):
         with TemporaryDirectory() as tmp:
-            outer=Path(tmp)
+            outer=Path(tmp).resolve()
             root=outer/"download"/"demo-main"
             root.mkdir(parents=True)
             (outer/"download.zip").touch()
@@ -179,7 +179,7 @@ class DirectoryImportTests(unittest.TestCase):
     def test_choose_project_folder_and_import_in_desktop(self):
         gc.collect()
         with TemporaryDirectory() as tmp:
-            path=Path(tmp,"project")
+            path=Path(tmp,"project").resolve()
             path.mkdir()
             (path/"guide"/"setup").mkdir(parents=True)
             (path/"guide"/"setup"/"deployment.md").write_text(

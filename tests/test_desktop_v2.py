@@ -278,7 +278,7 @@ class DesktopV2Tests(unittest.TestCase):
         self.assertFalse(app.catalog.exists())
 
     def test_large_bundle_review_edits_and_excludes_unchecked_members(self):
-        folder=Path(self.tmp.name,"bundle")
+        folder=Path(self.tmp.name,"bundle").resolve()
         folder.mkdir()
         for i in range(880):
             item=folder/f"skill-{i:03}"

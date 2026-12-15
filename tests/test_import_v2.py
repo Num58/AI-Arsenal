@@ -103,7 +103,7 @@ class ImportTests(unittest.TestCase):
 
     def test_reports_why_source_or_ai_item_was_skipped(self):
         with tempfile.TemporaryDirectory() as temp:
-            target = Path(temp, "bad", "SKILL.md")
+            target = Path(temp).resolve() / "bad" / "SKILL.md"
             target.parent.mkdir()
             target.write_bytes(b"\xf0\x80-invalid")
             report = []

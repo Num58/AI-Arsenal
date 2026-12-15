@@ -64,7 +64,7 @@ class CatalogMcpTests(unittest.TestCase):
             self.assertEqual(body(3)["entries"][0]["id"],"workflow")
             self.assertEqual(body(4)["entry"]["refs"][1]["tool"],"Editor")
             installed=Path(body(5)["installed"])
-            self.assertEqual(installed,workspace/".agents"/"skills"/"review"/"SKILL.md")
+            self.assertEqual(installed.resolve(),(workspace/".agents"/"skills"/"review"/"SKILL.md").resolve())
             self.assertTrue((installed.parent/"guide.md").is_file())
             self.assertFalse((installed.parent/".env").exists())
             self.assertIn('developer_instructions = "Edit carefully.',Path(body(6)["installed"]).read_text(encoding="utf-8"))
