@@ -26,6 +26,7 @@ class DirectoryImportTests(unittest.TestCase):
             return core.extract_entries({}, "fixture", sources, core.prepare_sources(sources))[0]
 
     def test_open_file_waits_for_explicit_analysis_and_allows_cancel(self):
+        entered,release=Event(),Event()
         with TemporaryDirectory() as tmp:
             path=Path(tmp,"qa.prompt")
             prompt="You are a testing expert."
@@ -38,7 +39,12 @@ class DirectoryImportTests(unittest.TestCase):
                 def button(label):
                     return next(w for w in children(root) if isinstance(w,ttk.Button) and w.cget("text")==label)
                 result=json.dumps({"entries":[{"type":"role","source":0,"name":"测试专家","content":prompt}]})
-                with patch("desktop_ui.filedialog.askopenfilenames",return_value=(str(path),)), patch("desktop_core._request",return_value=result) as request:
+                def slow_response(*args,**kwargs):
+                    entered.set()
+                    if not release.wait(4):
+                        raise TimeoutError("Test did not release the AI response")
+                    return result
+                with patch("desktop_ui.filedialog.askopenfilenames",return_value=(str(path),)), patch("desktop_core._request",side_effect=slow_response) as request:
                     for proceed in (False,True):
                         app.ai_button.invoke()
                         button("Agent 角色").invoke()
@@ -54,6 +60,14 @@ class DirectoryImportTests(unittest.TestCase):
                             request.assert_not_called()
                             continue
                         start.invoke()
+                        self.assertTrue(entered.wait(1))
+                        root.update()
+                        window=start.winfo_toplevel()
+                        progress=next(w for w in children(window) if isinstance(w,ttk.Progressbar))
+                        self.assertTrue(progress.winfo_viewable())
+                        self.assertEqual(str(progress.cget("mode")),"indeterminate")
+                        self.assertTrue(button("取消本次导入").winfo_viewable())
+                        release.set()
                         deadline=time.monotonic()+4
                         while app.running and time.monotonic()<deadline:
                             root.update()
@@ -63,6 +77,7 @@ class DirectoryImportTests(unittest.TestCase):
                         self.assertTrue(button("导入所选").winfo_exists())
                         self.assertFalse(app.catalog.exists())
             finally:
+                release.set()
                 root.destroy()
 
     def test_project_directory_draft_can_be_filled_by_rescan(self):
@@ -306,7 +321,8 @@ class DirectoryImportTests(unittest.TestCase):
                 win=review()
                 self.assertIsNotNone(win)
                 table=next(w for w in children(win) if isinstance(w,ttk.Treeview))
-                choices=next(w for w in children(win) if isinstance(w,ttk.Combobox))
+                choices=next(w for w in children(win) if isinstance(w,ttk.Combobox) and
+                             w.cget("values")[0]=="各自的建议分类")
                 ids={table.set(key,"name"):key for key in table.get_children()}
                 self.assertEqual(table.set(ids["review"],"category"),"代码审查")
                 self.assertEqual(table.set(ids["notes"],"category"),"笔记整理")

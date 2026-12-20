@@ -620,9 +620,39 @@ def skill_source(row, data):
     return None
 
 
-def skill_files(source, dest):
+def entry_version(row, data, *, skill_snapshot=None):
+    """Fingerprint the catalog entry and the files included in a Skill install."""
+    digest = hashlib.sha256(json.dumps(row, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    if row["type"] != "skill":
+        return digest.hexdigest()
+    if skill_snapshot is None:
+        try:
+            source = skill_source(row, data)
+            files = skill_files(source) if source else []
+            if not any(relative == Path("SKILL.md") for _, relative in files):
+                raise ValueError("SKILL.md missing")
+            skill_snapshot = {}
+            total = 0
+            for path, relative in files:
+                with path.open("rb") as stream:
+                    file_hash = hashlib.sha256()
+                    while chunk := stream.read(256 * 1024):
+                        total += len(chunk)
+                        if total > 64_000_000:
+                            raise ValueError("Skill package grew beyond its size limit")
+                        file_hash.update(chunk)
+                skill_snapshot[relative] = file_hash.digest()
+        except (OSError, ValueError):
+            digest.update(b"\0skill-package-unavailable")
+            return digest.hexdigest()
+    for relative in sorted(skill_snapshot, key=Path.as_posix):
+        digest.update(b"\0" + relative.as_posix().encode("utf-8") + b"\0" + skill_snapshot[relative])
+    return digest.hexdigest()
+
+
+def skill_files(source, dest=None):
     folder = source.parent.resolve()
-    if dest.resolve().is_relative_to(folder):
+    if dest is not None and dest.resolve().is_relative_to(folder):
         raise ValueError("目标目录不能放在 Skill 源目录内部。")
     files, size = [], 0
 
@@ -941,8 +971,17 @@ project 的 url 必须是资料中明确标为部署入口的完整 HTTP 或 HTT
 skill 可填 location，但只在资料明确说明时填写。资料的 kind 指定时只提取对应类型。角色缺少原文时跳过。没有符合项时返回空数组。"""
 
 
+REASONING_LEVELS = {"": "服务默认", "low": "低", "medium": "中", "high": "高"}
+
+
 def _request(config, key, messages, timeout=60):
-    data = json.dumps({"model": config["model"], "messages": messages}, ensure_ascii=False).encode()
+    payload = {"model": config["model"], "messages": messages}
+    effort = config.get("reasoning_effort", "")
+    if not isinstance(effort, str) or effort not in REASONING_LEVELS:
+        raise ValueError("AI 思考强度不正确，请重新保存 AI 设置。")
+    if effort:
+        payload["reasoning_effort"] = effort
+    data = json.dumps(payload, ensure_ascii=False).encode()
     url = endpoint(config["base"])
     validate_api_key(url,key,allow_lan_http=config.get("allow_lan_http", False))
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -961,6 +1000,8 @@ def _request(config, key, messages, timeout=60):
                  429: "请求限流或额度不足。"}
         if 300 <= error.code < 400:
             raise ValueError(f"API 地址返回重定向（HTTP {error.code}）。请填写提供方给出的最终接口地址。") from None
+        if effort and error.code in (400, 422):
+            hints[error.code] = "请核对模型是否支持所选思考强度；不支持时可改为「服务默认」再测试。"
         raise ValueError(f"AI 请求失败（HTTP {error.code}）。" + hints.get(error.code, "请检查提供商设置。")) from None
     except (OSError, urllib.error.URLError):
         raise ValueError("连接 AI 服务失败或超时，请检查网络和 API 地址。") from None
@@ -976,7 +1017,8 @@ def _request(config, key, messages, timeout=60):
 
 
 def test_connection(config, key):
-    _request(config, key, [{"role": "user", "content": "Reply only: OK"}], timeout=20)
+    _request(config, key, [{"role": "user", "content": "Reply only: OK"}],
+             timeout=60 if config.get("reasoning_effort") else 20)
 
 
 def prepare_sources(sources):

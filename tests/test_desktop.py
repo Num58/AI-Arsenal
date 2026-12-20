@@ -144,7 +144,7 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual({r["name"] for r in saved},{"原有角色","inventory","测试专家","文档站","扫描工具"})
                 self.assertNotIn("test-key",app.settings_path.read_text(encoding="utf-8"))
                 app.query.set("测试专家")
-                pump(lambda:app.heading.cget("text")=="搜索结果  ·  1")
+                pump(lambda:app.heading.cget("text")=="搜索结果" and app.result_count.cget("text")=="1 项")
         finally:
             root.destroy()
             fake.close()

@@ -30,11 +30,13 @@ def build():
                     relative = path.relative_to(python)
                     if path.is_file() and path.suffix != ".pyc" and not SKIP.intersection(relative.parts):
                         archive.write(path, relative.as_posix())
-            for name in ("Desktop.pyw", "desktop_ui.py", "desktop_core.py", "desktop_search.py", "desktop_compare.py"):
+            for name in ("Desktop.pyw", "desktop_ui.py", "desktop_core.py", "desktop_search.py", "desktop_compare.py",
+                         "desktop_display.py", "desktop_recommend.py", "desktop_recommend_ui.py", "catalog_mcp.py",
+                         "desktop_backup.py"):
                 archive.write(ROOT / name, name)
-            for path in sorted((ROOT / "desktop_assets").glob("*")):
+            for path in sorted((ROOT / "desktop_assets").rglob("*")):
                 if path.suffix in {".png", ".ico"}:
-                    archive.write(path, "desktop_assets/" + path.name)
+                    archive.write(path, path.relative_to(ROOT).as_posix())
         subprocess.run([
             str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+", "/codepage:65001",
             "/reference:System.Windows.Forms.dll", "/reference:System.IO.Compression.dll",

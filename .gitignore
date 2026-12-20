@@ -1,5 +1,6 @@
 # 本地数据与隐私（绝不入库）
 data/
+backups/
 *.log
 .env
 .env.*
@@ -17,9 +18,10 @@ env/
 
 # 构建产物与发布包
 dist/
+release/
 build/*.zip
 build/.windows-release-*/
-AI兵器谱.exe
+*.exe
 test-results/
 
 # 工具与编辑器

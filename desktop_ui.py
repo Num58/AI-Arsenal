@@ -16,11 +16,14 @@ from tkinter import ttk, filedialog, messagebox, simpledialog, font
 import webbrowser
 
 import desktop_core as core
+import desktop_backup as backup_tools
 from desktop_search import SearchIndex
 from desktop_compare import show_comparison
+from desktop_display import Display, enable_dpi_awareness
+from desktop_recommend_ui import Recommendation
 
-BG, PANEL, LINE, TEXT, MUTED, ACCENT = "#f4f6f7", "#ffffff", "#dce4e7", "#192c34", "#50636d", "#12645b"
-RAIL, SOFT, SELECT, INK = "#eaf0f3", "#f0f7f5", "#dbeee8", "#114f48"
+BG, PANEL, LINE, TEXT, MUTED, ACCENT = "#f5f7fa", "#ffffff", "#e0e7ed", "#182430", "#536475", "#087565"
+RAIL, SOFT, SELECT, INK = "#f1f4f8", "#edf4f5", "#dff2eb", "#075548"
 TYPE_ICONS = {"skill":"skill","role":"role","project":"project","bundle":"bundle","workflow":"workflow","task":"task"}
 SINGULAR = {**core.LABELS, "skill": "Skill"}
 FIELD_NAMES = {"name":"名称", "summary":"用途（原文）", "summary_zh":"用途（简体中文）", "category":"分类（用 / 分隔）", "keywords":"搜索词或任务别名", "verification":"实测记录（可选）",
@@ -34,6 +37,7 @@ class App:
         self.catalog = self.data / "catalog.json"
         self.settings_path = self.data / "desktop-settings.json"
         self.history_path = self.data / "import-history.json"
+        self.import_draft_path = self.data / "import-draft.json"
         self.defaults = core.standard_roots() if default_roots is None else default_roots
         self.state = core.load_catalog(self.catalog)
         self.settings = json.loads(self.settings_path.read_text(encoding="utf-8")) if self.settings_path.exists() else {}
@@ -51,17 +55,14 @@ class App:
         self.comparison_context = {}
         self.navigation = []
         root.title("AI兵器谱")
-        root.geometry("1170x720")
-        scale=float(root.tk.call("tk","scaling"))
-        min_height=530+round(max(0,scale-1.4)*155)
-        root.minsize(850,min_height)
+        self.display=Display(root)
+        self.size_main()
         root.configure(bg=BG)
-        assets=Path(__file__).with_name("desktop_assets")
-        self.icons={file.stem:tk.PhotoImage(master=root,file=file) for file in assets.glob("*.png")}
-        if "brand" in self.icons:
-            root.iconphoto(True,self.icons["brand"])
-        if (assets/"arsenal.ico").is_file() and sys.platform=="win32":
-            root.iconbitmap(default=str(assets/"arsenal.ico"))
+        self.assets=Path(__file__).with_name("desktop_assets")
+        self.icons={}
+        self.load_icons()
+        if (self.assets/"arsenal.ico").is_file() and sys.platform=="win32":
+            root.iconbitmap(default=str(self.assets/"arsenal.ico"))
         self.style()
         self.build()
         self.index()
@@ -69,51 +70,130 @@ class App:
         self.render()
         self._poll_job=root.after(60, self.poll)
         root.bind("<Destroy>",self.on_destroy,add="+")
+        root.bind("<Configure>",self.display_changed,add="+")
         self.search.focus_set()
 
     def on_destroy(self,event):
         if event.widget != self.root:
             return
-        for job in (getattr(self,"_poll_job",None),getattr(self,"_search_job",None)):
+        assistant=getattr(self,"recommendation",None)
+        if assistant and assistant.stop:
+            assistant.stop.set()
+        for job in (getattr(self,"_poll_job",None),getattr(self,"_search_job",None),
+                    getattr(self,"_display_job",None),getattr(assistant,"timer",None)):
             if job:
                 self.root.after_cancel(job)
 
+    def load_icons(self):
+        edge=min((16,20,24,28,32,36,40,48),key=lambda size:abs(size-self.display.px(16)))
+        variants=self.assets/f"dpi-{edge}"
+        paths={file.stem:file for file in self.assets.glob("*.png")}
+        paths.update({file.stem:file for file in variants.glob("*.png")})
+        for name,path in paths.items():
+            if name in self.icons:
+                self.icons[name].configure(file=path)
+            else:
+                self.icons[name]=tk.PhotoImage(master=self.root,file=path)
+        if "arsenal" in self.icons:
+            size=next(n for n in (8,6,5,4,3,2,1) if 256/n>=self.display.px(30))
+            mark=self.icons["arsenal"].subsample(size)
+            if "mark" not in self.icons:
+                self.icons["mark"]=mark
+            else:
+                target=self.icons["mark"]
+                target.configure(width=mark.width(),height=mark.height())
+                target.blank()
+                self.root.tk.call(str(target),"copy",str(mark))
+
+    def display_changed(self,event):
+        if event.widget is self.root and not getattr(self,"_display_job",None):
+            self._display_job=self.root.after_idle(self.refresh_display)
+
+    def refresh_display(self):
+        self._display_job=None
+        if self.display.refresh():
+            self.size_main(resize=False)
+            self.load_icons()
+            self.style()
+            self.size_columns()
+            self.arrange_toolbar()
+            self.arrange_compare()
+            self.arrange_detail()
+            self.fit_detail_title()
+            if self.recommendation:
+                self.recommendation.resize()
+
+    def size_main(self, *, resize=True):
+        text_scale=float(self.root.tk.call("tk","scaling"))*72/self.display.dpi
+        min_height=530+round(320*max(0,text_scale-1))
+        self.display.size(self.root,1220,760,(850,min_height),resize=resize)
+
+    def size_columns(self):
+        px=self.display.px
+        for i,(minimum,weight) in enumerate(((184,0),(320,3),(275,2))):
+            self.panes.columnconfigure(i,minsize=px(minimum),weight=weight)
+        self.tree.column("#0",width=px(160),minwidth=px(112))
+        for col,width,minimum in (("#0",190,95),("purpose",180,85),("kind",91,91)):
+            self.list.column(col,width=px(width),minwidth=px(minimum),stretch=col!="kind")
+
     def style(self):
+        px=self.display.px
+        density=float(self.root.tk.call("tk","scaling"))
+        roles={"body":(10,False),"small":(9,False),"caption":(9,True),"section":(12,True),
+               "title":(16,True),"brand":(17,True),"table":(10,True)}
+        if not hasattr(self,"fonts"):
+            self.fonts={key:font.Font(root=self.root,family="Microsoft YaHei UI") for key in roles}
+        for key,(size,bold) in roles.items():
+            self.fonts[key].configure(size=-round(size*density),weight="bold" if bold else "normal")
+        f=self.fonts
         s = ttk.Style(self.root)
         s.theme_use("clam")
-        s.configure(".", background=BG, foreground=TEXT, font=("Microsoft YaHei UI", 10))
-        s.configure("TButton", background=PANEL, foreground=TEXT, bordercolor=LINE, padding=(11, 8),
-                    focuscolor=ACCENT, lightcolor=PANEL, darkcolor=PANEL, relief="flat")
-        s.map("TButton", background=[("active", SOFT), ("disabled", BG)], foreground=[("disabled", "#76868d")],
-              bordercolor=[("focus",ACCENT)])
+        s.configure(".", background=BG, foreground=TEXT, font=f["body"])
+        s.configure("TButton", background=PANEL, foreground=TEXT, bordercolor=LINE, padding=(px(12), px(9)),
+                    focuscolor=ACCENT, lightcolor=PANEL, darkcolor=PANEL, relief="flat", borderwidth=1)
+        s.map("TButton", background=[("pressed",SELECT),("active", SOFT), ("disabled", BG)],
+              foreground=[("disabled", "#768494")],bordercolor=[("focus",ACCENT)])
         s.configure("Primary.TButton", background=ACCENT, foreground="#ffffff", bordercolor=ACCENT,
                     lightcolor=ACCENT,darkcolor=ACCENT)
-        s.map("Primary.TButton", background=[("active", INK), ("disabled", RAIL)],
-              foreground=[("disabled",MUTED),("!disabled","#ffffff")])
-        s.configure("Quiet.TButton",background=PANEL,bordercolor=PANEL,padding=(8,7))
-        s.configure("Danger.TButton",foreground="#974744")
+        s.map("Primary.TButton", background=[("pressed",INK),("active", "#066656"), ("disabled", RAIL)],
+              foreground=[("disabled",MUTED),("!disabled","#ffffff")],bordercolor=[("focus",TEXT)])
+        s.configure("Quiet.TButton",background=PANEL,bordercolor=PANEL,padding=(px(8),px(7)))
+        s.configure("Danger.TButton",foreground="#a43742")
         for item in ("TEntry", "TCombobox"):
-            s.configure(item, fieldbackground=PANEL, foreground=TEXT, insertcolor=TEXT, bordercolor=LINE, padding=(8, 6))
+            s.configure(item, fieldbackground=PANEL, foreground=TEXT, insertcolor=TEXT, bordercolor=LINE,
+                        padding=(px(10),px(7)))
             s.map(item, fieldbackground=[("readonly", PANEL)], foreground=[("readonly", TEXT)],
                   bordercolor=[("focus", ACCENT)])
-        s.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT, rowheight=42,
+        s.configure("Search.TEntry",fieldbackground=BG,padding=(px(12),px(8)),bordercolor=LINE)
+        s.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT,
+                    rowheight=max(px(40),f["body"].metrics("linespace")+px(12)),
                     borderwidth=0, relief="flat", bordercolor=PANEL)
-        s.configure("Treeview.Heading", background=BG, foreground=MUTED, padding=(8,10),
-                    borderwidth=0, relief="flat", font=("Microsoft YaHei UI",9,"bold"))
+        s.configure("Treeview.Heading", background=BG, foreground=MUTED, padding=(px(8),px(9)),
+                    borderwidth=0, relief="flat", font=f["caption"])
+        s.map("Treeview.Heading",background=[("active",RAIL)])
         s.map("Treeview", background=[("selected", SELECT)], foreground=[("selected", INK)])
-        s.configure("Rail.Treeview",background=RAIL,fieldbackground=RAIL,rowheight=39,bordercolor=RAIL)
+        s.configure("Rail.Treeview",background=RAIL,fieldbackground=RAIL,
+                    rowheight=max(px(36),f["body"].metrics("linespace")+px(10)),bordercolor=RAIL,indent=px(18))
         s.configure("Rail.TFrame",background=RAIL)
+        s.configure("RailNav.TButton",background=RAIL,bordercolor=RAIL,lightcolor=RAIL,
+                    darkcolor=RAIL,anchor="w",padding=(px(10),px(9)),font=f["caption"])
+        s.map("RailNav.TButton",
+              background=[("pressed",SELECT),("selected",SELECT),("active",LINE)],
+              foreground=[("selected",INK)],
+              bordercolor=[("focus",ACCENT),("selected",SELECT)])
         s.configure("Panel.TFrame",background=PANEL)
         s.configure("Panel.TLabel",background=PANEL)
-        s.configure("PanelMuted.TLabel",background=PANEL,foreground=MUTED,font=("Microsoft YaHei UI",9))
-        s.configure("RailHeading.TLabel",background=RAIL,foreground=MUTED,font=("Microsoft YaHei UI",9,"bold"))
-        s.configure("Section.TLabel",background=PANEL,foreground=ACCENT,font=("Microsoft YaHei UI",9,"bold"))
-        s.configure("PanelTitle.TLabel",background=PANEL,foreground=TEXT,font=("Microsoft YaHei UI",15,"bold"))
-        s.configure("Vertical.TScrollbar",background=LINE,troughcolor=PANEL,bordercolor=PANEL,arrowsize=11,gripcount=0)
+        s.configure("PanelMuted.TLabel",background=PANEL,foreground=MUTED,font=f["small"])
+        s.configure("RailHeading.TLabel",background=RAIL,foreground=MUTED,font=f["caption"])
+        s.configure("Section.TLabel",background=PANEL,foreground=ACCENT,font=f["caption"])
+        s.configure("PanelTitle.TLabel",background=PANEL,foreground=TEXT,font=f["title"])
+        s.configure("Brand.TLabel",background=PANEL,foreground=TEXT,font=f["brand"])
+        s.configure("Count.TLabel",background=BG,foreground=MUTED,font=f["caption"],padding=(px(8),px(4)))
+        s.configure("Vertical.TScrollbar",background=LINE,troughcolor=PANEL,bordercolor=PANEL,arrowsize=px(11),gripcount=0)
         s.configure("Horizontal.TProgressbar", background=ACCENT, troughcolor=PANEL)
         s.configure("Muted.TLabel", foreground=MUTED)
-        s.configure("Title.TLabel", font=("Microsoft YaHei UI", 17, "bold"))
-        s.configure("Detail.TLabel", font=("Microsoft YaHei UI", 13, "bold"))
+        s.configure("Title.TLabel", font=f["title"])
+        s.configure("Detail.TLabel", font=f["section"])
 
     def decorate(self, widget, icon):
         if icon in self.icons:
@@ -153,20 +233,25 @@ class App:
         return arrange
 
     def build(self):
-        top = ttk.Frame(self.root, style="Panel.TFrame",padding=(20, 13, 20, 11))
+        px=self.display.px
+        top = ttk.Frame(self.root, style="Panel.TFrame",padding=tuple(map(px,(22,12,22,12))))
         top.pack(fill="x")
-        self.glyph(top,"brand").pack(side="left",padx=(0,9))
-        ttk.Label(top, text="AI兵器谱", style="PanelTitle.TLabel").pack(side="left", padx=(0, 24))
-        self.query = tk.StringVar()
-        self.search = ttk.Entry(top, textvariable=self.query, width=8)
-        self.query.trace_add("write", self.search_changed)
+        self.glyph(top,"mark").pack(side="left",padx=(0,px(9)))
+        ttk.Label(top, text="AI兵器谱", style="Brand.TLabel").pack(side="left", padx=(0,px(24)))
         self.more_button = ttk.Button(top, text="设置…",width=0,command=lambda:self.popup(self.more_button,self.more_menu))
         self.more_button.pack(side="right")
-        self.add_button = ttk.Button(top, text="添加…",width=0,command=lambda:self.popup(self.add_button,self.add_menu))
-        self.add_button.pack(side="right",padx=(0,5))
-        ttk.Button(top,text="清除",width=0,style="Quiet.TButton",command=self.clear_query).pack(side="right",padx=(5,12))
-        self.glyph(top,"search").pack(side="left",padx=(0,6))
-        ttk.Label(top,text="搜索",style="PanelMuted.TLabel").pack(side="left",padx=(0,7))
+        self.catalog_header = ttk.Frame(top,style="Panel.TFrame")
+        self.catalog_header.pack(side="left",fill="x",expand=True,padx=(0,px(8)))
+        self.query = tk.StringVar()
+        self.search = ttk.Entry(self.catalog_header, textvariable=self.query, width=8,style="Search.TEntry")
+        self.query.trace_add("write", self.search_changed)
+        self.add_button = ttk.Button(self.catalog_header, text="添加…",width=0,command=lambda:self.popup(self.add_button,self.add_menu))
+        self.add_button.pack(side="right")
+        self.clear_search=ttk.Button(self.catalog_header,text="清除",width=0,style="Quiet.TButton",command=self.clear_query)
+        self.clear_search.pack(side="right",padx=(5,12))
+        self.clear_search.state(["disabled"])
+        self.glyph(self.catalog_header,"search").pack(side="left",padx=(0,6))
+        ttk.Label(self.catalog_header,text="搜索目录",style="PanelMuted.TLabel").pack(side="left",padx=(0,7))
         self.search.pack(side="left",fill="x",expand=True)
         self.decorate(self.add_button,"add")
         self.decorate(self.more_button,"settings")
@@ -178,12 +263,19 @@ class App:
         self.more_menu.add_command(label="AI 设置", command=self.ai_settings)
         self.more_menu.add_command(label="补齐中文…", command=self.translate_catalog)
         self.more_menu.add_command(label="管理导入目录…", command=self.manage_roots)
+        self.more_menu.add_command(label="继续审核草稿…", command=self.resume_import_review)
         self.more_menu.add_separator()
         self.more_menu.add_command(label="导出备份…", command=self.export)
         self.more_menu.add_command(label="关于 AI兵器谱", command=self.about)
         self.more_menu.add_command(label="恢复备份…", command=self.restore)
-        toolbar = ttk.Frame(self.root)
-        toolbar.pack(fill="x",padx=20,pady=(8,10))
+        panes = self.panes = tk.Frame(self.root,background=LINE)
+        panes.pack(fill="both", expand=True, padx=px(22),pady=(px(10),0))
+        panes.grid_propagate(False)
+        panes.rowconfigure(1,weight=1)
+        toolbar_band = ttk.Frame(panes,padding=tuple(map(px,(15,9,14,9))))
+        toolbar_band.grid(row=0,column=1,columnspan=2,sticky="ew",pady=(0,1))
+        toolbar = ttk.Frame(toolbar_band)
+        toolbar.pack(fill="x")
         self.folder_button = ttk.Button(toolbar,text="导入目录…",style="Primary.TButton",command=self.folder_import_dialog)
         self.scan_button = ttk.Button(toolbar,text="扫描本机 Skills",command=self.scan)
         self.ai_button = ttk.Button(toolbar, text="文件或文字识别…", command=lambda:self.folder_import_dialog(files=True))
@@ -191,22 +283,31 @@ class App:
         self.translation_button=ttk.Button(toolbar,text="补齐中文…",command=self.translate_catalog)
         controls=((self.folder_button,"folder"),(self.scan_button,"scan"),(self.ai_button,"ai"),
                   (self.history_button,"history"))
-        self.wrap_buttons(toolbar,tuple(self.decorate(button,icon) for button,icon in controls))
+        self.arrange_toolbar=self.wrap_buttons(toolbar,tuple(self.decorate(button,icon) for button,icon in controls))
 
-        panes = ttk.Frame(self.root)
-        panes.pack(fill="both", expand=True, padx=18, pady=(0, 5))
-        left=ttk.Frame(panes,style="Rail.TFrame",padding=(9,16,7,8))
-        middle=ttk.Frame(panes,style="Panel.TFrame",padding=(14,14,14,10))
-        right=ttk.Frame(panes,style="Panel.TFrame",padding=(14,14,12,10))
-        panes.grid_propagate(False)
-        panes.rowconfigure(0,weight=1)
-        for i,(pane,minimum,weight) in enumerate(((left,174,0),(middle,300,3),(right,250,2))):
-            panes.columnconfigure(i,minsize=minimum,weight=weight)
-            pane.grid(row=0,column=i,sticky="nsew",padx=(0,6) if i<2 else 0)
-        ttk.Label(left, text="分类目录", style="RailHeading.TLabel").pack(anchor="w", padx=7,pady=(0, 10))
-        self.tree = ttk.Treeview(left, show="tree", selectmode="browse",style="Rail.Treeview")
+        left=ttk.Frame(panes,style="Rail.TFrame",padding=tuple(map(px,(10,18,7,9))))
+        middle=ttk.Frame(panes,style="Panel.TFrame",padding=tuple(map(px,(15,16,15,10))))
+        right=ttk.Frame(panes,style="Panel.TFrame",padding=tuple(map(px,(16,16,14,10))))
+        left.grid(row=0,column=0,rowspan=2,sticky="nsew",padx=(0,1))
+        middle.grid(row=1,column=1,sticky="nsew",padx=(0,1))
+        right.grid(row=1,column=2,sticky="nsew")
+        self.catalog_panes=(toolbar_band,middle,right)
+        self.page="catalog"
+        self.recommendation=None
+        self.catalog_button=self.decorate(ttk.Button(left,text="工具目录",style="RailNav.TButton",
+                                                     command=self.show_catalog),"all")
+        self.catalog_button.state(["selected"])
+        self.recommend_button=self.decorate(ttk.Button(left,text="需求助手",style="RailNav.TButton",
+                                                       command=self.recommend),"ai")
+        for button in (self.catalog_button,self.recommend_button):
+            button.pack(fill="x",pady=(0,px(4)))
+        self.categories=ttk.Frame(left,style="Rail.TFrame")
+        self.categories.pack(fill="both",expand=True,pady=(px(15),0))
+        ttk.Separator(self.categories).pack(fill="x",pady=(0,px(14)))
+        ttk.Label(self.categories, text="分类目录", style="RailHeading.TLabel").pack(anchor="w", padx=px(7),pady=(0,px(8)))
+        self.tree = ttk.Treeview(self.categories, show="tree", selectmode="browse",style="Rail.Treeview")
         self.tree.column("#0", width=156, minwidth=115)
-        self.scrolled(left, self.tree)
+        self.scrolled(self.categories, self.tree)
         self.tree.bind("<<TreeviewSelect>>", self.tree_changed)
         self.tree.bind("<Button-3>", self.category_menu)
         self.tree.bind("<Shift-F10>", self.category_menu)
@@ -214,6 +315,8 @@ class App:
         heading.pack(fill="x", pady=(0, 8))
         self.heading = ttk.Label(heading, text="全部条目", style="PanelTitle.TLabel")
         self.heading.pack(side="left", fill="x", expand=True)
+        self.result_count=ttk.Label(heading,text="",style="Count.TLabel")
+        self.result_count.pack(side="right",padx=(8,0))
         self.filter = tk.StringVar(value="全部")
         self.facet = ttk.Combobox(middle, values=["全部", *core.LABELS.values()], textvariable=self.filter, state="readonly", width=10)
         self.facet.bind("<<ComboboxSelected>>", lambda _e:self.render())
@@ -228,20 +331,24 @@ class App:
         self.list.column("purpose", width=168, minwidth=75)
         self.list.column("kind", width=89, minwidth=89, stretch=False)
         self.list.configure(takefocus=True)
+        list_x = ttk.Scrollbar(self.table_frame, orient="horizontal", command=self.list.xview)
+        list_x.pack(side="bottom", fill="x")
+        self.list.configure(xscrollcommand=list_x.set)
+        self.list.bind("<Shift-MouseWheel>", self.scroll_catalog_sideways)
         self.scrolled(self.table_frame, self.list)
         self.table_frame.pack(fill="both",expand=True)
         self.empty_panel=tk.Frame(list_frame,background=PANEL,highlightbackground=LINE,highlightcolor=LINE,highlightthickness=1)
-        self.empty = ttk.Frame(self.empty_panel,style="Panel.TFrame",padding=(16, 14))
+        self.empty = ttk.Frame(self.empty_panel,style="Panel.TFrame",padding=(12, 9))
         self.empty.pack(fill="both",expand=True)
-        self.empty_label = ttk.Label(self.empty, style="PanelTitle.TLabel")
-        self.empty_label.pack(anchor="w", pady=(0,13))
+        self.empty_label = ttk.Label(self.empty, style="PanelTitle.TLabel",font=self.fonts["section"])
+        self.empty_label.pack(anchor="w", pady=(0,6))
         self.empty_actions = ttk.Frame(self.empty,style="Panel.TFrame")
         self.empty_actions.pack(fill="x")
         self.clear_empty=ttk.Button(self.empty_actions,text="清除搜索和筛选",width=0,command=self.clear_query)
         self.scan_empty=ttk.Button(self.empty_actions,text="扫描本机 Skills",width=0,style="Primary.TButton",command=self.scan)
         self.folder_empty=ttk.Button(self.empty_actions,text="导入目录…",width=0,style="Primary.TButton",command=self.folder_import_dialog)
         self.compare_bar=ttk.Frame(middle,style="Panel.TFrame")
-        self.compare_bar.pack(side="bottom",fill="x",before=list_frame,pady=(8,0))
+        self.list_frame=list_frame
         self.compare_button=ttk.Button(self.compare_bar,text="加入对比",padding=(6,5),command=self.toggle_compare)
         self.decorate(self.compare_button,"compare")
         self.compare_open=ttk.Button(self.compare_bar,text="对比 (0/2)",padding=(6,5),command=self.compare)
@@ -249,10 +356,11 @@ class App:
         self.arrange_compare=self.wrap_buttons(self.compare_bar,(self.compare_button,self.compare_open,self.compare_clear))
         self.list.bind("<<TreeviewSelect>>", self.item_changed)
         self.list.bind("<Double-1>", lambda e:self.detail.focus_set())
-        ttk.Label(right,text="详情",style="Section.TLabel").pack(anchor="w",pady=(0,4))
+        self.detail_kind=ttk.Label(right,text="详情",style="Section.TLabel")
+        self.detail_kind.pack(anchor="w",pady=(0,6))
         self.detail_name = ttk.Label(right,text="条目详情",style="PanelTitle.TLabel")
         self.detail_name.pack(anchor="w", fill="x", pady=(0, 8))
-        self.detail_title_font=font.Font(root=self.root,font=ttk.Style(self.root).lookup("PanelTitle.TLabel","font"))
+        self.detail_title_font=self.fonts["title"]
         self.detail_title="条目详情"
         self.detail_name.bind("<Configure>",lambda _event:self.fit_detail_title())
         self.bundle_actions=ttk.Frame(right,style="Panel.TFrame")
@@ -275,12 +383,15 @@ class App:
         detail_controls=(self.open_button,self.copy_button,self.edit_button,self.delete_button,self.links_button,self.back_button)
         for button,icon in zip(detail_controls,("open","copy","edit","delete","links","back")):
             self.decorate(button,icon)
-        self.wrap_buttons(actions,detail_controls)
+        self.arrange_detail=self.wrap_buttons(actions,detail_controls)
         self.detail_box=ttk.Frame(right,style="Panel.TFrame")
         self.project_ai=ttk.Button(right,text="AI 补全项目…",width=0,command=self.enrich_project)
         self.project_test=ttk.Button(right,text="记录启动实测…",width=0,command=self.record_launch_test)
         self.detail_box.pack(fill="both",expand=True)
-        self.detail=self.text_widget(self.detail_box,15)
+        self.detail=self.text_widget(self.detail_box,15,border=0)
+        self.detail.configure(padx=0,pady=px(7))
+        self.detail.tag_configure("field",font=self.fonts["caption"],foreground=MUTED)
+        self.detail.tag_configure("breadcrumb",font=self.fonts["small"],foreground=MUTED)
         self.scrolled(self.detail_box,self.detail)
         self.status = tk.StringVar(value="就绪")
         bottom = ttk.Frame(self.root, padding=(16, 5, 16, 10))
@@ -290,11 +401,46 @@ class App:
         status_label=ttk.Label(bottom,textvariable=self.status,style="Muted.TLabel")
         status_label.pack(side="left",fill="x",expand=True)
         self.status_label=status_label
-        self.root.bind("<Control-f>", lambda _e:self.search.focus_set())
+        self.size_columns()
+        self.root.bind("<Control-f>", self.focus_search)
         self.root.bind("<Escape>", self.escape_main)
 
-    def escape_main(self,event):
+    def recommend(self):
+        if self.page == "assistant":
+            return
+        if self.recommendation is None:
+            self.recommendation = Recommendation(self, self.panes)
+        self.page = "assistant"
+        self.catalog_button.state(["!selected"])
+        self.recommend_button.state(["selected"])
+        self.catalog_header.pack_forget()
+        self.categories.pack_forget()
+        for pane in self.catalog_panes:
+            pane.grid_remove()
+        self.recommendation.frame.grid(row=0,column=1,rowspan=2,columnspan=2,sticky="nsew")
+        self.recommendation.activate()
+
+    def show_catalog(self):
+        if self.page == "catalog":
+            return
+        self.page = "catalog"
+        self.recommendation.frame.grid_remove()
+        self.catalog_button.state(["selected"])
+        self.recommend_button.state(["!selected"])
+        self.catalog_header.pack(side="left",fill="x",expand=True,padx=(0,self.display.px(8)))
+        self.categories.pack(fill="both",expand=True,pady=(self.display.px(15),0))
+        for pane in self.catalog_panes:
+            pane.grid()
+        self.catalog_button.focus_set()
+
+    def focus_search(self,event):
         if event.widget.winfo_toplevel() == self.root:
+            self.show_catalog()
+            self.search.focus_set()
+            return "break"
+
+    def escape_main(self,event):
+        if event.widget.winfo_toplevel() == self.root and self.page == "catalog":
             self.clear_query()
 
     def clear_query(self):
@@ -312,10 +458,11 @@ class App:
         scroll.pack(side="right", fill="y")
         widget.pack(side="left", fill="both", expand=True)
 
-    def text_widget(self, frame, height=6):
+    def text_widget(self, frame, height=6, *, border=1):
         return tk.Text(frame, height=height, wrap="word", background=PANEL, foreground=TEXT, insertbackground=TEXT,
-                       selectbackground=SELECT, selectforeground=TEXT,relief="flat", highlightthickness=1, highlightbackground=LINE,
-                       highlightcolor=ACCENT, padx=9, pady=7, font=("Microsoft YaHei UI", 10), undo=True, width=24)
+                       selectbackground=SELECT, selectforeground=TEXT,relief="flat", highlightthickness=border,
+                       highlightbackground=LINE, highlightcolor=ACCENT, padx=self.display.px(9), pady=self.display.px(7),
+                       font=self.fonts["body"], spacing2=self.display.px(2), undo=True, width=24)
 
     def index(self):
         self.by_id = {r["id"]:r for r in self.state["records"]}
@@ -445,8 +592,7 @@ class App:
             messagebox.showinfo("AI 分析","没有得到可用的分类建议。",parent=self.root)
             return
         win,body=self.dialog("审核 AI 分类建议")
-        win.geometry("820x500")
-        win.minsize(640,390)
+        self.display.size(win,820,500,(640,390))
         ttk.Label(body,text="勾选要应用的用途和分类。推荐类型供参考，原条目类型保留。",wraplength=600).pack(anchor="w",pady=(0,8))
         footer=ttk.Frame(body)
         footer.pack(side="bottom",fill="x",pady=(8,0))
@@ -539,7 +685,9 @@ class App:
                     seen.update(fingerprint)
                 visible.append(row)
             chosen=visible
-        self.heading.configure(text=f"{name}  ·  {len(chosen)}")
+        self.heading.configure(text=name)
+        self.result_count.configure(text=f"{len(chosen)} 项")
+        self.clear_search.state(["!disabled" if query else "disabled"])
         self.hits=ranked
         for i,r in enumerate(chosen):
             hit=ranked.get(r["id"])
@@ -556,9 +704,12 @@ class App:
             self.selected=None
         if chosen:
             self.empty_panel.pack_forget()
+            if not self.compare_bar.winfo_manager():
+                self.compare_bar.pack(side="bottom",fill="x",before=self.list_frame,pady=(8,0))
             if not self.table_frame.winfo_manager():
                 self.table_frame.pack(fill="both",expand=True)
         else:
+            self.compare_bar.pack_forget()
             self.empty_label.configure(text="没有匹配的条目" if query else "目录还是空的" if not self.sorted else "此分类暂无条目")
             for control in (self.clear_empty,self.scan_empty,self.folder_empty):
                 control.pack_forget()
@@ -574,6 +725,11 @@ class App:
         if iid:
             self.selected = iid[0]
             self.show_detail()
+
+    def scroll_catalog_sideways(self,event):
+        if event.delta:
+            self.list.xview_scroll(-3 if event.delta>0 else 3,"units")
+        return "break"
 
     def fit_detail_title(self):
         width=self.detail_name.winfo_width()
@@ -593,6 +749,7 @@ class App:
     def show_detail(self):
         r = self.by_id.get(self.selected)
         self.detail_title=r["name"] if r else "条目详情"
+        self.detail_kind.configure(text=core.LABELS[r["type"]] if r else "详情")
         self.fit_detail_title()
         if r and r["type"]=="bundle":
             members,pending=self.bundle_members(r["id"])
@@ -612,14 +769,22 @@ class App:
             self.project_test.pack_forget()
         self.detail.configure(state="normal")
         self.detail.delete("1.0","end")
+        workflow=bool(r and r["type"]=="workflow")
+        copy_label="复制调用指令" if workflow else "复制"
+        if self.copy_button.cget("text")!=copy_label:
+            self.copy_button.configure(text=copy_label)
+            self.arrange_detail()
         for b, ok in [(self.open_button,bool(r and (r.get("url") or r.get("source")))),
-                      (self.copy_button,bool(r and (r.get("content") or r.get("url")))),(self.edit_button,bool(r)),(self.delete_button,bool(r))]:
+                      (self.copy_button,bool(r and (workflow or r.get("content") or r.get("url")))),(self.edit_button,bool(r)),(self.delete_button,bool(r))]:
             b.state(["!disabled" if ok else "disabled"])
         self.back_button.state(["!disabled" if self.navigation else "disabled"])
         self.links_button.state(["!disabled" if r and (any(ref["id"] for ref in r.get("refs",[])) or self.related.get(r["id"])) else "disabled"])
         if r:
             path = [core.LABELS[r["type"]],*(r.get("category") or (["待分类"] if r["type"] in core.KINDS else []))]
-            lines = [r["name"]," › ".join(path),"用途\n"+self.purpose(r)]
+            if self.detail_title!=self.detail_name.cget("text"):
+                self.detail.insert("end",r["name"]+"\n","breadcrumb")
+            self.detail.insert("end"," › ".join(path)+"\n\n","breadcrumb")
+            lines = ["用途\n"+self.purpose(r)]
             if r.get("type")=="project" and not r.get("url"):
                 lines.append("访问地址\n待补充")
             if r.get("summary") and (r["type"]=="project" or not core.has_chinese(r["summary"])):
@@ -640,7 +805,10 @@ class App:
                     lines.append(f"启动方案 {i} · {option['name']} · {status}\n"+option["command"]
                                  +(("\n依据："+option["evidence"]) if option["evidence"] else "")
                                  +(("\n实测："+option["tested_at"]+" · "+option["result"]) if option["tested_at"] else ""))
-            self.detail.insert("end","\n\n".join(lines)+"\n\n")
+            for section in lines:
+                label,_,value=section.partition("\n")
+                self.detail.insert("end",label+"\n","field")
+                self.detail.insert("end",value+"\n\n")
             if "refs" in r:
                 self.detail.insert("end",{"bundle":"套装成员","workflow":"流程步骤","task":"任务推荐"}[r["type"]]+"\n")
                 preview=8 if r["type"]=="bundle" else 300
@@ -662,6 +830,8 @@ class App:
                 self.detail.insert("end","\n收录于\n")
                 for x in related:
                     self.detail_link(x["id"],"")
+        else:
+            self.detail.insert("end","尚未选择条目","breadcrumb")
         self.detail.configure(state="disabled")
         self.update_compare()
 
@@ -680,6 +850,7 @@ class App:
         if iid not in self.by_id:
             return
         if not self.list.exists(iid):
+            self.filter.set("全部")
             self.query.set("")
             self.tree.selection_set(self.by_id[iid]["type"])
             self.selected=iid
@@ -712,8 +883,7 @@ class App:
         ids=list(dict.fromkeys([ref["id"] for ref in r.get("refs",[]) if ref["id"]]+[item["id"] for item in self.related.get(r["id"],[])]))
         bundle=r["type"]=="bundle"
         win,body=self.dialog("套装成员" if bundle else "关联条目")
-        win.geometry("740x510")
-        win.minsize(525,350)
+        self.display.size(win,740,510,(525,350))
         query=tk.StringVar(master=win)
         ttk.Label(body,text="搜索成员" if bundle else "搜索关联条目").pack(anchor="w")
         entry=ttk.Entry(body,textvariable=query)
@@ -798,9 +968,17 @@ class App:
 
     def copy_item(self):
         r=self.by_id[self.selected]
+        workflow=r["type"]=="workflow"
+        if workflow:
+            content=(f"请用 AI兵器谱 MCP（personal-tools）的 catalog_get 读取「{r['name']}」"
+                     f"（ID：{r['id']}），按其中的步骤执行。"
+                     "有关联 Skill 时，优先使用已安装的 Skill；未安装时，用关联 ID 查询并读取 skill_file。"
+                     "若无法访问所需工具或资料，请告诉我缺什么。")
+        else:
+            content=r.get("content") or r["url"]
         self.root.clipboard_clear()
-        self.root.clipboard_append(r.get("content") or r["url"])
-        self.status.set("已复制")
+        self.root.clipboard_append(content)
+        self.status.set("已复制工作流程调用指令" if workflow else "已复制")
 
     def edit_item(self):
         record=self.by_id[self.selected]
@@ -829,7 +1007,7 @@ class App:
         win.configure(bg=BG)
         win.columnconfigure(0,weight=1)
         win.bind("<Escape>",lambda _e:win.destroy())
-        frame=ttk.Frame(win,padding=16)
+        frame=ttk.Frame(win,padding=self.display.px(16))
         frame.grid(row=0,column=0,sticky="nsew")
         win.rowconfigure(0,weight=1)
         win.deiconify()
@@ -838,13 +1016,12 @@ class App:
         win.focus_set()
         return win,frame
 
-    def editor(self, kind, old=None):
-        original=old or {}
+    def editor(self, kind, old=None, *, prefill=None):
+        original=old or prefill or {}
         current=self.tree.selection()
         current_kind, current_path=self.nodes.get(current[0],("",())) if current else ("",())
         win, body=self.dialog(("编辑" if old else "添加")+" "+SINGULAR[kind])
-        win.geometry("620x"+("660" if kind not in core.KINDS else "600"))
-        win.minsize(520,450)
+        self.display.size(win,620,660 if kind not in core.KINDS else 600,(520,450))
         actions=ttk.Frame(body)
         actions.pack(side="bottom",fill="x",pady=(8,0))
         scroll=ttk.Scrollbar(body,orient="vertical")
@@ -972,8 +1149,7 @@ class App:
             old=steps[index] if index is not None else {"id":"","title":"","note":""}
             owner=content.winfo_toplevel()
             win,body=self.dialog("编辑步骤" if index is not None else "添加步骤")
-            win.geometry("570x465")
-            win.minsize(520,400)
+            self.display.size(win,570,465,(520,400))
             footer=ttk.Frame(body)
             footer.pack(side="bottom",fill="x",pady=(5,0))
             title=tk.StringVar(master=win,value=old["title"] or self.by_id.get(old["id"],{}).get("name",""))
@@ -1107,7 +1283,7 @@ class App:
         self.index();self.refresh_tree();self.render();self.status.set(message)
         return True
 
-    def background(self, label, action, success, failure=None, exclusive=None):
+    def background(self, label, action, success, failure=None, exclusive=None, *, show_progress=True):
         if self.running:
             self.status.set("正在处理上一项任务")
             return
@@ -1117,7 +1293,10 @@ class App:
             exclusive.state(["disabled"])
         for control in (self.scan_button,self.scan_empty,self.folder_empty,self.folder_button,self.ai_button):
             control.state(["disabled"])
-        self.progress.pack(side="right",before=self.status_label,padx=(8,8));self.progress.start(13);self.status.set(label)
+        if show_progress:
+            self.progress.pack(side="right",before=self.status_label,padx=(8,8))
+            self.progress.start(13)
+        self.status.set(label)
         job=object()
         self._completion=(job,success,failure,exclusive)
         results=self.results
@@ -1200,8 +1379,7 @@ class App:
 
     def show_history(self):
         win,body=self.dialog("导入记录")
-        win.geometry("850x550")
-        win.minsize(660,450)
+        self.display.size(win,850,550,(660,450))
         header=ttk.Frame(body)
         header.pack(fill="x",pady=(0,9))
         ttk.Label(header,text="最近 20 次导入",style="Detail.TLabel").pack(side="left")
@@ -1355,7 +1533,7 @@ class App:
             local()
             return
         win,body=self.dialog("分析 Skill")
-        win.geometry("640x330")
+        self.display.size(win,640,330)
         footer=ttk.Frame(body)
         footer.pack(side="bottom",fill="x")
         ttk.Label(body,text=f"{len(rows)} 条 Skill",style="Detail.TLabel").pack(anchor="w")
@@ -1444,7 +1622,7 @@ class App:
             return
         options=row["launch_options"]
         win,body=self.dialog("记录启动实测")
-        win.geometry("580x375")
+        self.display.size(win,580,375)
         footer=ttk.Frame(body)
         footer.pack(side="bottom",fill="x")
         ttk.Label(body,text="启动方案").pack(anchor="w")
@@ -1498,8 +1676,7 @@ class App:
 
     def discover_import_folder(self, folder, kind, create_bundle, *, project_target=None):
         win,body=self.dialog("查找目录资料")
-        win.geometry("575x240")
-        win.minsize(520,215)
+        self.display.size(win,575,240,(520,215))
         ttk.Label(body,text=Path(folder).name or folder,style="Detail.TLabel",wraplength=470).pack(anchor="w")
         status=tk.StringVar(master=win,value="正在查找目录资料…")
         ttk.Label(body,textvariable=status,wraplength=470).pack(anchor="w",pady=10)
@@ -1556,7 +1733,7 @@ class App:
 
     def folder_import_dialog(self, files=False):
         win,body=self.dialog("识别文件和文字" if files else "导入目录")
-        win.minsize(450,275)
+        self.display.size(win,450,300,(450,275))
         ttk.Label(body,text="选择导入类型",style="Detail.TLabel").pack(anchor="w",pady=(2,12))
         config=self.settings.get("ai",{})
         if all(config.get(k) for k in ("base","model")):
@@ -1575,40 +1752,73 @@ class App:
             button=ttk.Button(body,text=label,command=lambda k=kind,b=bundle:pick(k,b))
             self.decorate(button,"bundle" if bundle else kind).pack(fill="x",pady=(0,8))
 
-    def review_import(self, label, drafts, specs=(), *, originals=None, skipped=()):
+    def resume_import_review(self):
+        if self.running:
+            return
+        try:
+            saved=json.loads(self.import_draft_path.read_text(encoding="utf-8"))
+            if not isinstance(saved,dict) or saved.get("version")!=1:
+                raise ValueError("草稿版本无效。")
+            specs=saved["specs"]
+            if any(len(group)!=3 or not all(isinstance(value,str) for value in group) for group in specs):
+                raise ValueError("套装资料格式无效。")
+            drafts=[]
+            for group,row in saved["drafts"]:
+                if type(group) is not int or not 0<=group<max(1,len(specs)):
+                    raise ValueError("草稿分组无效。")
+                drafts.append((group,{**row,**core.validated(row)}))
+            originals=saved.get("originals")
+            if originals is not None:
+                originals={row["id"]:core.validated(originals[row["id"]]) for _,row in drafts}
+            skipped=saved["skipped"]
+            if not drafts or not isinstance(skipped,list) or not isinstance(saved["label"],str):
+                raise ValueError("草稿资料不完整。")
+            self.review_import(saved["label"],drafts,specs,originals=originals,skipped=skipped,resumed=saved)
+        except FileNotFoundError:
+            messagebox.showinfo("继续审核草稿","没有已保留的草稿。",parent=self.root)
+        except (OSError,ValueError,TypeError,KeyError) as error:
+            messagebox.showerror("无法打开草稿",str(error),parent=self.root)
+
+    def review_import(self, label, drafts, specs=(), *, originals=None, skipped=(), resumed=None):
         if not drafts:
             messagebox.showinfo("没有可审核的条目",skipped[0]["reason"] if skipped else "本次分析没有生成可用草稿。",parent=self.root)
             return
         win,body=self.dialog("待确认导入")
-        win.geometry("900x580")
-        scale=float(win.tk.call("tk","scaling"))
-        win.minsize(670+round(max(0,scale-1.4)*140),420+round(max(0,scale-1.4)*125))
+        self.display.size(win,900,580,(670,420))
+        body.columnconfigure(0,weight=1)
+        body.rowconfigure(2,weight=3,minsize=self.display.px(65))
+        body.rowconfigure(3,weight=2,minsize=self.display.px(65))
         bar=ttk.Frame(body)
-        bar.pack(fill="x",pady=(0,8))
-        ttk.Label(bar,text=label,style="Detail.TLabel").pack(side="left")
+        bar.grid(row=0,column=0,sticky="ew",pady=(0,8))
+        bar.columnconfigure(0,weight=1)
+        heading=ttk.Label(bar,text=label,style="Detail.TLabel")
+        heading.grid(row=0,column=0,sticky="w")
         count=tk.StringVar(master=win)
-        ttk.Label(bar,textvariable=count,style="Muted.TLabel").pack(side="right")
+        ttk.Label(bar,textvariable=count,style="Muted.TLabel").grid(row=1,column=0,columnspan=2,sticky="w")
+        filter_name=tk.StringVar(master=win,value="全部状态")
         category_bar=ttk.Frame(body)
-        category_bar.pack(fill="x",pady=(0,8))
+        category_bar.grid(row=1,column=0,sticky="ew",pady=(0,8))
         footer=ttk.Frame(body)
-        footer.pack(side="bottom",fill="x",pady=(8,0))
+        footer.grid(row=5,column=0,sticky="ew",pady=(8,0))
         feedback=tk.StringVar(master=win)
-        ttk.Label(body,textvariable=feedback,style="Muted.TLabel",wraplength=620).pack(side="bottom",fill="x")
+        ttk.Label(body,textvariable=feedback,style="Muted.TLabel",wraplength=self.display.px(620)).grid(row=4,column=0,sticky="ew")
         details=ttk.Frame(body)
-        details.pack(side="bottom",fill="x",pady=(8,0))
-        ttk.Label(details,text="选中条目详情").pack(anchor="w",pady=(0,3))
+        details.grid(row=3,column=0,sticky="nsew",pady=(8,0))
+        detail_header=ttk.Frame(details)
+        detail_header.pack(fill="x",pady=(0,3))
+        ttk.Label(detail_header,text="选中条目详情").pack(side="left")
         detail_box=ttk.Frame(details)
-        detail_box.pack(fill="x")
-        preview=self.text_widget(detail_box,4)
+        detail_box.pack(fill="both",expand=True)
+        preview=self.text_widget(detail_box,2)
         preview.configure(undo=False,state="disabled")
         self.scrolled(detail_box,preview)
         box=ttk.Frame(body)
-        box.pack(fill="both",expand=True)
+        box.grid(row=2,column=0,sticky="nsew")
         columns=("check","status","name","kind","category","summary")
         table=ttk.Treeview(box,columns=columns,show="headings",selectmode="extended",takefocus=True)
         for col,title,width in zip(columns,("勾选","状态","名称","类型","分类","用途"),(50,76,205,110,205,355)):
             table.heading(col,text=title)
-            table.column(col,width=width,minwidth=50 if col=="check" else 65,stretch=False)
+            table.column(col,width=self.display.px(width),minwidth=self.display.px(50 if col=="check" else 65),stretch=False)
         vertical=ttk.Scrollbar(box,orient="vertical",command=table.yview)
         horizontal=ttk.Scrollbar(box,orient="horizontal",command=table.xview)
         table.configure(yscrollcommand=vertical.set,xscrollcommand=horizontal.set)
@@ -1624,34 +1834,50 @@ class App:
         table.bind("<Shift-Left>",lambda _e:scroll_sideways(-3))
         table.bind("<Shift-Right>",lambda _e:scroll_sideways(3))
         edits=[row for _,row in drafts]
-        recommended=[tuple(row["category"]) for row in edits]
+        recommended=(list(map(tuple,resumed["recommended"])) if resumed and
+                     len(resumed.get("recommended",()))==len(edits) else [tuple(row["category"]) for row in edits])
         kinds={row["type"] for row in edits}
         available=set(recommended)
         available.update(tuple(row["category"]) for row in self.state["records"] if row["type"] in kinds)
         category_choices=tuple(" / ".join(path) for path in sorted(available-{(),("待分类",)}))
         indices=[str(i) for i in range(len(drafts))]
-        persisted={row["id"] for row in self.state["records"]}
         duplicates=set()
         project_updates=set()
         project_current={}
+        duplicate_current={}
         checked=set()
         eligible=set()
         linked=set()
         preview_value=""
         saving=False
+        stale_originals=set()
         def recalculate(initial=False):
+            persisted=set(self.by_id)
             report=[]
-            if originals is None:
-                core.merge_entries(self.state["records"],edits,fill_blanks="project",report=report)
+            stale_originals.clear()
+            if originals is not None:
+                stale_originals.update(key for key,row in zip(indices,edits)
+                                       if self.by_id.get(row["id"])!=originals[row["id"]])
+                reviewed=()
+            else:
+                stale_originals.update(key for key,row in zip(indices,edits) if row.get("_project_target")
+                                       and self.by_id.get(row["_project_target"],{}).get("type")!="project")
+                active=[(key,row) for key,row in zip(indices,edits) if key not in stale_originals]
+                core.merge_entries(self.state["records"],[row for _,row in active],fill_blanks="project",report=report)
+                reviewed=list(zip((key for key,_ in active),report))
             duplicates.clear()
-            duplicates.update(key for key,line in zip(indices,report) if line["status"]=="reused")
+            duplicates.update(key for key,line in reviewed if line["status"]=="reused")
             project_updates.clear()
-            project_updates.update(key for key,line in zip(indices,report) if line["status"]=="updated")
+            project_updates.update(key for key,line in reviewed if line["status"]=="updated")
             project_current.clear()
-            project_current.update((key,self.by_id[line["id"]]) for key,line in zip(indices,report)
+            project_current.update((key,self.by_id[line["id"]]) for key,line in reviewed
                                    if key in project_updates and line["id"] in persisted)
+            duplicate_current.clear()
+            local={row["id"]:row for row in edits}
+            duplicate_current.update((key,self.by_id.get(line["id"]) or local.get(line["id"]))
+                                     for key,line in reviewed if key in duplicates)
             linked.clear()
-            for key,line in zip(indices,report):
+            for key,line in reviewed:
                 if key not in duplicates or not specs or line["id"] not in persisted:
                     continue
                 name,_,source=specs[drafts[int(key)][0]]
@@ -1659,16 +1885,41 @@ class App:
                 if name and (not old or all(ref["id"]!=line["id"] for ref in old["refs"])):
                     linked.add(key)
             eligible.clear()
-            eligible.update(set(indices)-duplicates | linked)
+            eligible.update((set(indices)-duplicates-stale_originals) | linked)
             if initial:
-                checked.update(eligible-duplicates)
+                checked.update(resumed.get("checked",()) if resumed else eligible-duplicates)
             checked.intersection_update(eligible)
             for key in indices:
                 paint(key)
+            apply_filter()
+            refresh()
+        def apply_filter(_event=None):
+            mode=filter_name.get()
+            target=[key for key in indices if mode=="全部状态"
+                    or (mode=="已存在" and key in duplicates)
+                    or (mode=="待补全" and key not in duplicates and key not in stale_originals and (originals is not None or key in project_updates))
+                    or (mode=="新增" and originals is None and key not in duplicates and key not in project_updates and key not in stale_originals)
+                    or (mode=="未勾选" and key not in checked)]
+            if tuple(target)!=table.get_children():
+                focus=table.focus()
+                old_selection=table.selection()
+                table.detach(*table.get_children())
+                for key in target:
+                    table.move(key,"","end")
+                visible=set(target)
+                table.selection_set(*(key for key in old_selection if key in visible))
+                if focus in visible:
+                    table.focus(focus)
+                elif target:
+                    table.focus(target[0])
+                    table.selection_set(target[0])
+                    table.yview_moveto(0)
+                else:
+                    table.focus("")
             refresh()
         def paint(key):
             row=visible_row(key)
-            status="已存在" if key in duplicates else "待补齐" if originals is not None or key in project_updates else "新增"
+            status="目录已变更" if key in stale_originals else "已存在" if key in duplicates else "待补齐" if originals is not None or key in project_updates else "新增"
             values=("☑" if key in checked else "☐" if key in eligible else "－",status,row["name"],
                     core.LABELS[row["type"]]," / ".join(row["category"]),row["summary_zh"] or row["summary"])
             if table.exists(key):
@@ -1687,10 +1938,22 @@ class App:
                              if current.get(k) and (k!="category" or current[k]!=["待分类"])}}
         def refresh():
             nonlocal preview_value
-            count.set(f"已勾选 {len(checked)} / {len(drafts)}"+(f" · 未识别 {len(skipped)}" if skipped else ""))
+            fill=len(project_updates) if originals is None else len(indices)-len(duplicates)-len(stale_originals)
+            new=len(indices)-len(duplicates)-len(stale_originals)-fill
+            count.set(f"已选 {len(checked)} · 新增 {new} · 已存在 {len(duplicates)} · 待补全 {fill} · 未勾选 {len(indices)-len(checked)}"
+                      +(f" · 冲突 {len(stale_originals)}" if stale_originals else "")
+                      +(f" · 未识别 {len(skipped)}" if skipped else ""))
             submit.state(["!disabled" if checked and not saving else "disabled"])
+            inspect.state(["!disabled" if checked and not saving else "disabled"])
+            apply_checked.state(["!disabled" if any(can_classify(k) for k in checked) else "disabled"])
             key=table.focus()
             if not key or not table.exists(key):
+                edit.state(["disabled"])
+                apply_selected.state(["disabled"])
+                preview_value=""
+                preview.configure(state="normal")
+                preview.delete("1.0","end")
+                preview.configure(state="disabled")
                 return
             i=int(key)
             row=visible_row(key)
@@ -1720,6 +1983,8 @@ class App:
                     context.append("已有项目：提交仅补空白字段，保留现有信息")
             if key in duplicates:
                 context.append("沿用已有条目，只添加成员引用" if key in linked else "已有条目保持原样")
+            if key in stale_originals:
+                context.append("正式条目已变更或不存在，本次不会应用旧建议。")
             if recommended[i] and tuple(row["category"])!=recommended[i]:
                 context.append("建议分类："+" / ".join(recommended[i]))
             content="\n".join(context)
@@ -1730,11 +1995,10 @@ class App:
                 preview.insert("1.0",content)
                 preview.configure(state="disabled")
                 preview.yview_moveto(0)
-            edit.state(["disabled" if saving else "!disabled"])
+            edit.state(["disabled" if saving or key in stale_originals else "!disabled"])
             apply_selected.state(["!disabled" if any(can_classify(k) for k in table.selection()) else "disabled"])
-            apply_checked.state(["!disabled" if any(can_classify(k) for k in checked) else "disabled"])
         def can_classify(key):
-            if saving or key in duplicates:
+            if saving or key in duplicates or key in stale_originals:
                 return False
             if project_current.get(key,{}).get("category") not in (None,[],["待分类"]):
                 return False
@@ -1757,7 +2021,7 @@ class App:
                 else:
                     checked.discard(key)
                 paint(key)
-            refresh()
+            apply_filter()
         def toggle(_event=None):
             keys=table.selection() or (table.focus(),)
             set_checked(keys,any(k in eligible and k not in checked for k in keys))
@@ -1772,17 +2036,44 @@ class App:
                 return "break"
         def edit_draft(_event=None):
             key=table.focus()
-            if saving or not key or not table.exists(key):
+            if saving or not key or not table.exists(key) or key in stale_originals:
                 return
             i=int(key)
             row=edits[i]
+            if key in duplicates and duplicate_current.get(key):
+                sub,panel=self.dialog("比较重复项")
+                self.display.size(sub,780,440,(570,340))
+                panel.rowconfigure(0,weight=1)
+                for column,(heading,record) in enumerate((("目录中的条目",duplicate_current[key]),("本次草稿",row))):
+                    panel.columnconfigure(column,weight=1,uniform="compare")
+                    section=ttk.Frame(panel)
+                    section.grid(row=0,column=column,sticky="nsew",padx=(0,6) if column==0 else (6,0))
+                    ttk.Label(section,text=heading,style="Detail.TLabel").pack(anchor="w",pady=(0,6))
+                    area=ttk.Frame(section)
+                    area.pack(fill="both",expand=True)
+                    reader=self.text_widget(area)
+                    self.scrolled(area,reader)
+                    for field in ("name","category","summary_zh","summary","source"):
+                        value=record.get(field)
+                        if value:
+                            reader.insert("end",FIELD_NAMES[field]+"："+
+                                          (" / ".join(value) if isinstance(value,list) else value)+"\n\n")
+                    reader.configure(state="disabled")
+                def restore(_event=None):
+                    sub.destroy()
+                    win.grab_set()
+                    table.focus_set()
+                sub.protocol("WM_DELETE_WINDOW",restore)
+                sub.bind("<Escape>",restore)
+                ttk.Button(panel,text="关闭",command=restore).grid(row=1,column=1,sticky="e",pady=(8,0))
+                return
             shown=visible_row(key)
             original=originals[row["id"]] if originals is not None else None
             fields=("summary_zh","category") if original is not None else ("name","summary","summary_zh","category")
             if row["type"]=="project":
                 fields+=("url","startup")
             sub,panel=self.dialog("查看草稿" if key in duplicates else "编辑草稿")
-            sub.geometry("580x570" if row["type"]=="project" else "540x500" if row["type"]=="role" else "540x415")
+            self.display.size(sub,*( (580,570) if row["type"]=="project" else (540,500) if row["type"]=="role" else (540,415) ))
             variables={}
             for field in fields:
                 ttk.Label(panel,text="项目描述" if row["type"]=="project" and field=="summary" else FIELD_NAMES[field]).pack(anchor="w",pady=(2,2))
@@ -1830,11 +2121,8 @@ class App:
                 close()
             if key not in duplicates:
                 ttk.Button(panel,text="保存草稿",command=save,style="Primary.TButton").pack(side="right",padx=7)
-        def commit():
-            nonlocal saving
-            if self.running or not checked:
-                return
-            current=self.state["records"]
+        def plan(records):
+            current=records
             report=[]
             added=[]
             if originals is not None:
@@ -1858,12 +2146,94 @@ class App:
                     current,new,_=core.merge_entries(current,rows,name,location,bundle_source=source if name else "",
                                                       fill_blanks="project",report=report)
                     added.extend(new)
+            return current,report,added
+        def refresh_changed_catalog():
+            latest=core.load_catalog(self.catalog)
+            if latest["revision"]==self.state["revision"]:
+                return False
+            previous_report=plan(self.state["records"])[1]
+            old_checked=set(checked)
+            self.state=latest
+            self.index();self.refresh_tree();self.render()
+            try:
+                history=json.loads(self.history_path.read_text(encoding="utf-8")) if self.history_path.exists() else []
+                if isinstance(history,list):
+                    self.history=history
+            except (OSError,ValueError):
+                pass
+            recalculate()
+            current_report=plan(latest["records"])[1]
+            before={(row["id"],row["status"],row["reason"]):row["name"] for row in previous_report}
+            after={(row["id"],row["status"],row["reason"]):row["name"] for row in current_report}
+            changed=list(dict.fromkeys(
+                [edits[int(key)]["name"] for key in sorted(old_checked-checked,key=int)] +
+                [before[key] for key in before.keys()-after.keys()] + [after[key] for key in after.keys()-before.keys()]))
+            message="目录已被其他窗口更新，已重新计算本批变更。"
+            if changed:
+                message+="请复核："+ "、".join(changed[:4]) + ("等" if len(changed)>4 else "") + "。"
+            feedback.set(message+"确认后可重新提交。")
+            return True
+        def inspect_plan():
+            if saving or not checked:
+                return
+            try:
+                if refresh_changed_catalog() and not checked:
+                    return
+                current,report,_=plan(self.state["records"])
+            except (OSError,ValueError) as error:
+                feedback.set("无法预览："+str(error))
+                return
+            sub,panel=self.dialog("提交变更预览")
+            self.display.size(sub,770,500,(570,340))
+            frame=ttk.Frame(panel)
+            frame.pack(fill="both",expand=True)
+            reader=self.text_widget(frame)
+            self.scrolled(frame,reader)
+            labels={"added":"新增","updated":"补齐或更新","reused":"沿用"}
+            old={row["id"]:row for row in self.state["records"]}
+            names={row["id"]:row["name"] for row in current}
+            reader.insert("end"," · ".join(f"{title} {sum(row['status']==status for row in report)}"
+                          for status,title in labels.items())+f" · 未勾选 {len(indices)-len(checked)}\n\n")
+            for status,title in labels.items():
+                rows=[row for row in report if row["status"]==status]
+                if rows:
+                    reader.insert("end",title+"\n"+"\n".join(row["name"]+"  "+row["reason"] for row in rows)+"\n\n")
+            for bundle in current:
+                if bundle["type"]=="bundle" and bundle!=old.get(bundle["id"]):
+                    reader.insert("end",f"套装：{bundle['name']}（提交后 {len(bundle['refs'])} 个成员）\n"+
+                                  "\n".join(names.get(ref["id"],ref["id"]) for ref in bundle["refs"])+"\n\n")
+            reader.configure(state="disabled")
+            def restore(_event=None):
+                sub.destroy()
+                win.grab_set()
+                inspect.focus_set()
+            sub.protocol("WM_DELETE_WINDOW",restore)
+            sub.bind("<Escape>",restore)
+            ttk.Button(panel,text="返回审核",command=restore).pack(side="right",pady=(8,0))
+            reader.focus_set()
+        def commit():
+            nonlocal saving
+            if self.running or not checked:
+                return
+            try:
+                if refresh_changed_catalog():
+                    inspect.focus_set()
+                    return
+                current,report,added=plan(self.state["records"])
+            except (OSError,ValueError) as error:
+                feedback.set("无法保存："+str(error))
+                return
             saving=True
             cancel.state(["disabled"])
             feedback.set("正在保存所选条目…")
             refresh()
             def completed():
                 win.destroy()
+                if resumed:
+                    try:
+                        self.import_draft_path.unlink(missing_ok=True)
+                    except OSError:
+                        self.status.set(self.status.get()+"；已导入，未能清理本机草稿")
                 if added:
                     target=next((row for row in added if row["type"]=="bundle"),added[0])
                     self.query.set("")
@@ -1874,13 +2244,51 @@ class App:
                 nonlocal saving
                 saving=False
                 cancel.state(["!disabled"])
-                feedback.set("保存失败："+str(error))
+                feedback.set("保存失败："+str(error)+"。已保留当前勾选和修改。")
+                try:
+                    refresh_changed_catalog()
+                except (OSError,ValueError) as reload_error:
+                    feedback.set(f"保存失败：{error}。无法重新读取目录：{reload_error}")
                 refresh()
                 submit.focus_set()
             self.import_delta(label,current,report,completed,failed)
+        def keep_draft():
+            if saving:
+                return
+            if not resumed and self.import_draft_path.exists() and not messagebox.askyesno(
+                    "替换已保留的草稿","已有一份本机导入草稿。要用这批草稿替换它吗？",parent=win):
+                return
+            payload={"version":1,"label":label,"drafts":[(group,edits[int(key)]) for key,(group,_) in zip(indices,drafts)],
+                     "specs":specs,"originals":originals,"skipped":skipped,"recommended":recommended,
+                     "checked":sorted(checked,key=int),"filter":filter_name.get(),"focus":table.focus(),
+                     "yview":table.yview()[0],"xview":table.xview()[0]}
+            try:
+                core.atomic_json(self.import_draft_path,payload)
+            except (OSError,ValueError) as error:
+                feedback.set("无法保留草稿："+str(error))
+                return
+            win.destroy()
+            self.status.set("草稿已保留，可从「设置 → 继续审核草稿」打开。")
         def close(_event=None):
             if not saving:
+                if resumed:
+                    choice=messagebox.askyesnocancel("保留导入草稿？",
+                            "选择「是」保留本次修改；选择「否」放弃本批草稿。",parent=win)
+                    if choice is None:
+                        return
+                    if choice:
+                        keep_draft()
+                        return
+                    try:
+                        self.import_draft_path.unlink(missing_ok=True)
+                    except OSError as error:
+                        feedback.set("无法放弃草稿："+str(error))
+                        return
                 win.destroy()
+        status_filter=ttk.Combobox(category_bar,textvariable=filter_name,state="readonly",width=10,
+                                   values=("全部状态","新增","已存在","待补全","未勾选"))
+        status_filter.pack(side="left",padx=(0,8))
+        status_filter.bind("<<ComboboxSelected>>",apply_filter)
         ttk.Label(category_bar,text="分类").pack(side="left",padx=(0,7))
         category_box=ttk.Combobox(category_bar,state="readonly",width=24,values=("各自的建议分类",*category_choices))
         category_box.current(0)
@@ -1889,7 +2297,7 @@ class App:
         apply_selected.pack(side="left",padx=6)
         apply_checked=ttk.Button(category_bar,text="应用到勾选项",command=lambda:set_category(checked))
         apply_checked.pack(side="right")
-        ttk.Button(footer,text="全选可导入项",command=lambda:set_checked(indices,True)).pack(side="left")
+        ttk.Button(footer,text="全选可导入项",command=lambda:set_checked(table.get_children(),True)).pack(side="left")
         ttk.Button(footer,text="取消全选",command=lambda:set_checked(indices,False)).pack(side="left",padx=6)
         edit=self.decorate(ttk.Button(footer,text="查看或编辑草稿",command=edit_draft,state="disabled"),"edit")
         edit.pack(side="left")
@@ -1899,9 +2307,13 @@ class App:
         win.bind("<Escape>",close)
         submit=self.decorate(ttk.Button(footer,text="导入所选",command=commit,style="Primary.TButton"),"add")
         submit.pack(side="right",padx=7)
+        inspect=ttk.Button(bar,text="预览变更",command=inspect_plan)
+        inspect.grid(row=0,column=1,sticky="e",padx=(6,0))
+        keep=ttk.Button(detail_header,text="保留草稿",command=keep_draft)
+        keep.pack(side="right")
         table.bind("<Button-1>",click)
         table.bind("<space>",toggle)
-        table.bind("<Control-a>",lambda _e:(set_checked(indices,True),"break")[1])
+        table.bind("<Control-a>",lambda _e:(set_checked(table.get_children(),True),"break")[1])
         table.bind("<Return>",edit_draft)
         def double_click(event):
             if table.identify_row(event.y) and table.identify_column(event.x)!="#1":
@@ -1909,9 +2321,20 @@ class App:
         table.bind("<Double-Button-1>",double_click)
         table.bind("<<TreeviewSelect>>",lambda _e:refresh())
         recalculate(initial=True)
-        table.focus(indices[0])
-        table.selection_set(indices[0])
+        if resumed:
+            filter_name.set(resumed.get("filter","全部状态"))
+            apply_filter()
+        visible=table.get_children()
+        focus=resumed.get("focus") if resumed else None
+        if visible:
+            key=focus if focus in visible else visible[0]
+            table.focus(key)
+            table.selection_set(key)
         table.focus_set()
+        if resumed:
+            win.update_idletasks()
+            table.yview_moveto(resumed.get("yview",0))
+            table.xview_moveto(resumed.get("xview",0))
         refresh()
 
     def translate_catalog(self):
@@ -1999,6 +2422,11 @@ class App:
             entry=ttk.Entry(fields,textvariable=var,show=mask,width=43)
             entry.pack(fill="x",pady=(2,9))
             widgets.append(entry)
+        ttk.Label(fields,text="思考强度").pack(anchor="w")
+        level_codes={label:code for code,label in core.REASONING_LEVELS.items()}
+        effort=tk.StringVar(master=win,value=core.REASONING_LEVELS.get(config.get("reasoning_effort",""),"服务默认"))
+        effort_field=ttk.Combobox(fields,textvariable=effort,values=tuple(level_codes),state="readonly")
+        effort_field.pack(fill="x",pady=(2,9))
         consent=ttk.Checkbutton(fields,text="允许通过局域网 HTTP 发送 Key（未加密）",variable=allow_lan_http)
         consent.pack(anchor="w",pady=(0,8))
         message=ttk.Label(body,textvariable=feedback,wraplength=505,style="Muted.TLabel",justify="left")
@@ -2010,6 +2438,8 @@ class App:
 
         def values():
             now={"base":base.get().strip(),"model":model.get().strip()}
+            if level := level_codes[effort.get()]:
+                now["reasoning_effort"]=level
             url=core.endpoint(now["base"])
             if not now["model"]:
                 raise ValueError("请填写模型名称。")
@@ -2059,13 +2489,13 @@ class App:
             tested=None
             testing=True
             feedback.set("正在测试："+core.endpoint(now["base"]))
-            for widget in (*widgets,consent,save_button,test):
+            for widget in (*widgets,effort_field,consent,save_button,test):
                 widget.state(["disabled"])
             def done(error=None):
                 nonlocal testing,tested
                 testing=False
                 if win.winfo_exists():
-                    for widget in (*widgets,consent,save_button,test):
+                    for widget in (*widgets,effort_field,consent,save_button,test):
                         widget.state(["!disabled"])
                     if error:
                         feedback.set(str(error))
@@ -2081,7 +2511,7 @@ class App:
             if not testing:
                 feedback.set("配置已更改，尚未测试。")
 
-        for var in (base,model,key,allow_lan_http):
+        for var in (base,model,key,effort,allow_lan_http):
             var.trace_add("write",edited)
         def address_edited(*_):
             if allow_lan_http.get():
@@ -2104,6 +2534,7 @@ class App:
         win.minsize(min_width,min_height)
         win.geometry(f"{min_width}x{min_height}")
         widgets[1].focus_set()
+        return win
 
     def ai_dialog(self, prefills=None, *, kind="", discovery_notes=(), project_target=None):
         config=self.settings.get("ai",{})
@@ -2112,8 +2543,7 @@ class App:
             return
         mode=prefills[0].kind if prefills and prefills[0].root else ""
         win,body=self.dialog("识别项目目录" if mode=="project" else "识别角色目录" if mode=="role" else "识别文件和文字")
-        win.geometry("690x510" if mode else "690x610")
-        win.minsize(520,380 if mode else 485)
+        self.display.size(win,690,510 if mode else 610,(520,380 if mode else 485))
         footer=ttk.Frame(body)
         footer.pack(side="bottom",fill="x")
         sources=list(prefills or [])
@@ -2174,10 +2604,12 @@ class App:
         self_text=self.text_widget(body,9);self_text.pack(fill="both",expand=True)
         if mode:
             self_text.pack_forget()
-        ttk.Label(body,textvariable=feedback,wraplength=590,style="Muted.TLabel").pack(anchor="w",pady=8)
+        ttk.Label(footer,textvariable=feedback,wraplength=self.display.px(450),style="Muted.TLabel").pack(fill="x",pady=(8,4))
+        progress=ttk.Progressbar(footer,mode="indeterminate")
         def close(_event=None):
             if pending:
                 canceled.set()
+                progress.stop()
                 self.end_background(job)
                 self.status.set("已取消入库；已发出的请求可能仍在处理")
             win.destroy()
@@ -2204,11 +2636,15 @@ class App:
                 control.state(["disabled"])
             self_text.configure(state="disabled")
             cancel.configure(text="取消本次导入")
-            feedback.set("正在识别资料…")
+            feedback.set("正在识别资料，等待 AI 响应…")
+            progress.pack(fill="x",before=btn,pady=(0,8))
+            progress.start(15)
             def reset():
                 nonlocal pending
                 pending=False
                 if win.winfo_exists():
+                    progress.stop()
+                    progress.pack_forget()
                     btn.configure(text="开始 AI 分析")
                     for control in (choose_button,remove_button):
                         control.state(["!disabled"])
@@ -2243,21 +2679,45 @@ class App:
         (btn if mode else self_text).focus_set()
 
     def export(self):
-        file=filedialog.asksaveasfilename(parent=self.root,defaultextension=".json",initialfile="tool-index-backup.json",filetypes=[("JSON","*.json")])
+        if self.running:
+            return
+        file=filedialog.asksaveasfilename(parent=self.root,defaultextension=".zip",initialfile="AI兵器谱-便携备份.zip",
+                                          filetypes=[("便携备份","*.zip")])
         if file:
-            try:
-                p=Path(file)
-                if p.resolve() in (self.settings_path.resolve(),self.catalog.resolve(),self.history_path.resolve()):
-                    raise ValueError("请另选备份文件位置。")
-                core.atomic_json(p,self.state);self.status.set("已导出备份")
-            except (ValueError,OSError) as err:
-                messagebox.showerror("无法导出",str(err),parent=self.root)
+            state=self.state
+            self.background("正在打包目录和 Skill 资源…",lambda:backup_tools.export_bundle(Path(file),state,self.data),
+                            lambda _:self.status.set("已导出便携备份"),
+                            lambda err:messagebox.showerror("无法导出",str(err),parent=self.root))
 
     def restore(self):
-        file=filedialog.askopenfilename(parent=self.root,filetypes=[("JSON","*.json")])
+        if self.running:
+            return
+        file=filedialog.askopenfilename(parent=self.root,filetypes=[("便携备份","*.zip"),("旧版目录备份","*.json")])
         if file:
+            path=Path(file)
+            if path.suffix.lower()==".zip":
+                revision=self.state["revision"]
+                def failure(error):
+                    messagebox.showerror("无法恢复",str(error),parent=self.root)
+                def restored(state):
+                    self.state=state
+                    self.index();self.refresh_tree();self.render()
+                    self.status.set("已恢复便携备份")
+                def viewed(info):
+                    count, skills, missing, projects, token=info
+                    detail=f"将用备份中的 {count} 条记录替换当前目录，包含 {skills} 个 Skill 资源包。"
+                    for label,names in (("未打包的 Skill",missing),("找不到本地路径的项目",projects)):
+                        if names:
+                            detail+=f"\n{label} {len(names)} 项："+"、".join(names[:4])
+                            if len(names)>4:
+                                detail+="等"
+                    if messagebox.askyesno("预览恢复",detail,parent=self.root):
+                        self.background("正在恢复便携备份…",lambda:backup_tools.restore_bundle(path,self.catalog,revision,token),
+                                        restored,failure)
+                self.background("正在检查备份…",lambda:backup_tools.preview(path),viewed,failure)
+                return
             try:
-                backup=core.load_catalog(Path(file))
+                backup=core.load_catalog(path)
                 if messagebox.askyesno("恢复备份",f"用备份中的 {len(backup['records'])} 条记录替换当前目录？",parent=self.root):
                     self.try_save(backup["records"],"已恢复备份")
             except (ValueError,OSError) as err:
@@ -2269,6 +2729,7 @@ class App:
 
 
 def main(data=core.DATA):
+    enable_dpi_awareness()
     root=tk.Tk()
     try:
         App(root,data=data)

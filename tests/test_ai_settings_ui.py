@@ -33,7 +33,7 @@ class AISettingsUITests(unittest.TestCase):
         app.more_menu.invoke(0)
         self.root.update()
         dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
-        fields = [w for w in descendants(dialog) if isinstance(w, ttk.Entry)]
+        fields = [w for w in descendants(dialog) if w.winfo_class() == "TEntry"]
         buttons = {w.cget("text"): w for w in descendants(dialog) if isinstance(w, ttk.Button)}
         return dialog, fields, buttons
 
@@ -84,10 +84,13 @@ class AISettingsUITests(unittest.TestCase):
         self.wait_for(dialog, "HTTP 401")
         self.assertFalse(app.settings_path.exists())
         self.fill(fields, fake.config["base"], fake.config["model"], "accepted-key")
+        effort = next(w for w in descendants(dialog) if isinstance(w, ttk.Combobox))
+        effort.current(3)
         self.click(buttons["测试连接"])
         self.wait_for(dialog, "连接成功")
         self.assertEqual(fake.last[0:2], ("/v1/chat/completions", "Bearer accepted-key"))
         self.assertEqual(fake.last[2]["model"], fake.config["model"])
+        self.assertEqual(fake.last[2]["reasoning_effort"], "high")
         self.click(buttons["保存"])
         self.wait_for(dialog, "已保存，连接测试通过")
         stored = app.settings_path.read_text(encoding="utf-8")
@@ -101,6 +104,7 @@ class AISettingsUITests(unittest.TestCase):
         self.root = new_root
         reopened = App(new_root, self.folder, [])
         dialog, fields, buttons = self.open_settings(reopened)
+        self.assertEqual(next(w for w in descendants(dialog) if isinstance(w, ttk.Combobox)).get(), "高")
         self.assertEqual([field.get() for field in fields], [fake.config["base"], fake.config["model"], ""])
         fake.last = None
         self.click(buttons["测试连接"])
@@ -133,6 +137,7 @@ class AISettingsUITests(unittest.TestCase):
         self.click(buttons["测试连接"])
         self.wait_for(dialog, "连接成功")
         self.assertIsNone(fake.last[1])
+        self.assertNotIn("reasoning_effort", fake.last[2])
         self.click(buttons["保存"])
         self.wait_for(dialog, "已保存，连接测试通过")
         self.assertEqual(json.loads(app.settings_path.read_text(encoding="utf-8"))["ai"], fake.config)

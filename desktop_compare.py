@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from desktop_core import LABELS, localized_text
+from desktop_display import Display
 
 
 def _get(recommendation, field):
@@ -62,8 +63,8 @@ def show_comparison(app, rows, recommendations=None):
 
     win.protocol("WM_DELETE_WINDOW", close)
     win.bind("<Escape>", lambda _: close())
-    win.geometry(f"{min(950, max(620, root.winfo_screenwidth() - 80))}x{min(600, max(460, root.winfo_screenheight() - 100))}")
-    win.minsize(600, 400)
+    display = app.display if hasattr(app, "display") else Display(root)
+    display.size(win,950,600,(600,400))
     frame.columnconfigure(0, weight=1)
     frame.rowconfigure(1, weight=1)
     ttk.Label(frame, text="并排对比", style="Detail.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 12))
@@ -91,7 +92,7 @@ def show_comparison(app, rows, recommendations=None):
     headers = [("name", "条目"), ("type", "类型"), ("summary", "适合做什么"),
                ("recommendation", "任务推荐"), ("category", "分类"),
                ("location", "位置"), ("source", "来源或入口"), ("verification", "验证记录")]
-    label_width, cells = 102, []
+    label_width, cells = display.px(102), []
     content.columnconfigure(0, minsize=label_width)
     for i in range(len(columns)):
         content.columnconfigure(i + 1, weight=1, uniform="item")
@@ -110,7 +111,7 @@ def show_comparison(app, rows, recommendations=None):
 
     def resize(event):
         canvas.itemconfigure(window_id, width=event.width)
-        width = max(110, (event.width - label_width) // len(columns) - 20)
+        width = max(display.px(110), (event.width - label_width) // len(columns) - display.px(20))
         for label in cells:
             label.configure(wraplength=width)
 

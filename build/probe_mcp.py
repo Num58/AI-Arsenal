@@ -14,7 +14,7 @@ with TemporaryDirectory() as tmp:
     workspace.mkdir()
     catalog = root / "catalog.json"
     catalog.write_text(json.dumps({"version":1,"revision":1,"records":[
-        {"id":"sample","type":"workflow","name":"Daily report","summary":"Compile updates",
+        {"id":"sample","type":"workflow","name":"Sample workflow","summary":"Compile updates",
          "refs":[{"id":"","title":"Gather updates","note":"Review the latest activity"}]}]}),encoding="utf-8")
     config = [
         "mcp_servers.personal-tools.command='py'",
@@ -44,16 +44,41 @@ with TemporaryDirectory() as tmp:
                            "capabilities":{"experimentalApi":True}},1)
         send("initialized",{})
         status=send("mcpServerStatus/list",{"serverName":"personal-tools","detail":"toolsAndAuthOnly"},2)
-        assert set(status["data"][0]["tools"])=={"catalog_search","catalog_get","catalog_install"},status
-        print("Codex discovered all three tools",flush=True)
+        assert set(status["data"][0]["tools"])=={"catalog_search","catalog_get","catalog_install","catalog_check_plan"},status
+        print("Codex discovered all four tools",flush=True)
         thread=send("thread/start",{"cwd":str(workspace),"ephemeral":True},3)["thread"]["id"]
-        for i,tool,args in [(4,"catalog_search",{"query":"daily"}),
-                            (5,"catalog_install",{"id":"sample","client":"codex"})]:
+        def call(tool,args,i,*,expect_error=False):
             result=send("mcpServer/tool/call",{"threadId":thread,"server":"personal-tools","tool":tool,"arguments":args},i)
-            assert not result.get("isError"),result
-        installed=workspace/".agents"/"skills"/"workflow-daily-report"/"SKILL.md"
-        assert "Gather updates" in installed.read_text(encoding="utf-8")
-        print("Codex queried and installed the workflow in the temporary workspace",flush=True)
+            assert bool(result.get("isError"))==expect_error,result
+            if expect_error:
+                return result
+            return json.loads(result["content"][0]["text"])
+        call("catalog_search",{"query":"sample"},4)
+        version=call("catalog_get",{"id":"sample"},5)["version"]
+        checked=call("catalog_check_plan",{"entries":[{"id":"sample","version":version}]},6)
+        assert checked["entries"][0]["status"]=="ready",checked
+        read=call("catalog_get",{"id":"sample","expected_version":version},7)
+        assert read["version"]==version,read
+        updated=json.loads(catalog.read_text(encoding="utf-8"))
+        updated["revision"]+=1
+        updated["records"][0]["refs"][0]["note"]="Review the latest activity and flag open items"
+        catalog.write_text(json.dumps(updated),encoding="utf-8")
+        rejected_read=call("catalog_get",{"id":"sample","expected_version":version},8,expect_error=True)
+        rejected_install=call("catalog_install",{"id":"sample","client":"codex","expected_version":version},9,expect_error=True)
+        for rejection in (rejected_read,rejected_install):
+            assert rejection["structuredContent"]["code"]=="version_changed",rejection
+        installed=workspace/".agents"/"skills"/"workflow-sample-workflow"/"SKILL.md"
+        assert not (workspace/".agents").exists()
+        latest=call("catalog_check_plan",{"entries":[{"id":"sample","version":version}]},10)["entries"][0]
+        assert latest["version_status"]=="changed" and latest["dependency_status"]=="ready",latest
+        recovered=call("catalog_get",{"id":"sample","expected_version":latest["version"]},11)
+        assert recovered["version"]==latest["version"],recovered
+        call("catalog_install",{"id":"sample","client":"codex","expected_version":latest["version"]},12)
+        assert "flag open items" in installed.read_text(encoding="utf-8")
+        print("Codex rejected the stale plan without writing, then read and installed the confirmed workflow",flush=True)
     finally:
-        proc.kill()
-        proc.wait()
+        try:
+            proc.communicate(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate(timeout=5)

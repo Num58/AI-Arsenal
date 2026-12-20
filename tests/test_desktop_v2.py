@@ -19,6 +19,48 @@ def widgets(parent):
 
 
 class DesktopV2Tests(unittest.TestCase):
+    def test_large_review_filter_and_duplicate_comparison_preserve_hidden_selection(self):
+        prior=core.validated({"type":"skill","name":"已有工具","summary":"相同原始描述","summary_zh":"目录现有用途"})
+        app=self.app_with([prior])
+        self.root.deiconify()
+        duplicate=core.validated({**prior,"id":"duplicate","summary_zh":"本次建议用途"})
+        drafts=[(0,duplicate)]+[(0,core.validated({"type":"skill","name":f"草稿 {i}"})) for i in range(899)]
+        app.review_import("900 条测试草稿",drafts)
+        self.root.update()
+        win=next(w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel))
+        win.geometry("670x440")
+        self.root.update()
+        table=next(w for w in widgets(win) if isinstance(w,ttk.Treeview))
+        status=next(w for w in widgets(win) if isinstance(w,ttk.Combobox) and w.get()=="全部状态")
+        buttons={w.cget("text"):w for w in widgets(win) if isinstance(w,ttk.Button)}
+        def select_state(value):
+            status.set(value)
+            status.event_generate("<<ComboboxSelected>>")
+            self.root.update()
+        self.assertEqual(len(table.get_children()),900)
+        for name in ("导入所选","查看或编辑草稿"):
+            button=buttons[name]
+            self.assertGreaterEqual(button.winfo_width(),button.winfo_reqwidth())
+            self.assertLessEqual(button.winfo_rootx()+button.winfo_width(),win.winfo_rootx()+win.winfo_width())
+        select_state("已存在")
+        self.assertEqual(table.get_children(),("0",))
+        buttons["查看或编辑草稿"].invoke()
+        self.root.update()
+        pair=next(w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel) and w.title()=="比较重复项")
+        readers=[w.get("1.0","end") for w in widgets(pair) if isinstance(w,tk.Text)]
+        self.assertIn("目录现有用途",readers[0])
+        self.assertIn("本次建议用途",readers[1])
+        next(w for w in widgets(pair) if isinstance(w,ttk.Button)).invoke()
+        select_state("新增")
+        self.assertEqual(len(table.get_children()),899)
+        self.assertEqual(table.item("899","values")[0],"☑")
+        select_state("待补全")
+        self.assertFalse(table.get_children())
+        self.assertTrue(buttons["导入所选"].instate(["!disabled"]))
+        buttons["导入所选"].invoke()
+        self.wait(lambda: not win.winfo_exists())
+        self.assertEqual(len(core.load_catalog(app.catalog)["records"]),900)
+
     def setUp(self):
         gc.collect()
         self.tmp=TemporaryDirectory()
@@ -26,6 +68,7 @@ class DesktopV2Tests(unittest.TestCase):
         self.root.withdraw()
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(self.root.destroy)
+        self.addCleanup(self.root.tk.call,"tk","scaling",self.root.tk.call("tk","scaling"))
 
     def app_with(self, rows=()):
         path=Path(self.tmp.name,"catalog.json")
@@ -192,7 +235,7 @@ class DesktopV2Tests(unittest.TestCase):
                                 limit_y<=top+parent.winfo_height(),button.cget("text"))
                 parent=parent.master
         for button in (app.add_button,app.more_button,app.scan_button,app.folder_button,app.ai_button,
-                       app.history_button,app.folder_empty,app.compare_button,app.compare_open,app.compare_clear):
+                       app.history_button,app.folder_empty):
             fully_visible(button)
         skill=core.validated({"type":"skill","name":"待整理"})
         bundle=core.validated({"type":"bundle","name":"需要在详情保留完整名称的套装"*9,"refs":[{"id":skill["id"]}]})
@@ -200,10 +243,41 @@ class DesktopV2Tests(unittest.TestCase):
         app.focus_record(bundle["id"])
         self.root.update()
         for button in (app.bundle_ai,app.bundle_members_button,app.open_button,app.copy_button,
-                       app.edit_button,app.delete_button,app.links_button,app.back_button):
+                       app.edit_button,app.delete_button,app.links_button,app.back_button,
+                       app.compare_button,app.compare_open,app.compare_clear):
             fully_visible(button)
         self.assertTrue(app.detail.winfo_viewable())
         self.assertIn(bundle["name"],app.detail.get("1.0","end"))
+
+    def test_monitor_dpi_change_updates_icon_font_and_window_limits(self):
+        with patch("desktop_display._native",True), patch("desktop_display.window_dpi",return_value=144) as dpi, \
+                patch("desktop_display.work_area",return_value=(3840,2160)):
+            app=self.app_with()
+            self.root.deiconify()
+            self.root.update()
+            self.assertEqual(app.icons["folder"].width(),24)
+            self.assertEqual(self.root.minsize()[0],1275)
+            before=app.fonts["body"].metrics("linespace")
+            icon=app.icons["folder"]
+            dpi.return_value=192
+            app.refresh_display()
+            self.root.update()
+            self.assertIs(app.icons["folder"],icon)
+            self.assertEqual(icon.width(),32)
+            self.assertEqual(self.root.minsize()[0],1700)
+            self.assertGreater(app.fonts["body"].metrics("linespace"),before)
+            for button in (app.folder_button,app.scan_button,app.ai_button,app.history_button,app.folder_empty):
+                self.assertTrue(button.winfo_viewable(),button.cget("text"))
+                self.assertGreaterEqual(button.winfo_width(),button.winfo_reqwidth())
+            width,height=self.root.minsize()
+            self.root.geometry(f"{width}x{height}")
+            app.recommend_button.invoke()
+            self.root.update()
+            for button in (app.catalog_button,app.recommend_button,app.recommendation.primary,app.recommendation.example):
+                self.assertTrue(button.winfo_viewable(),button.cget("text"))
+                self.assertGreaterEqual(button.winfo_width(),button.winfo_reqwidth())
+                self.assertLessEqual(button.winfo_rooty()+button.winfo_height(),
+                                     self.root.winfo_rooty()+self.root.winfo_height())
 
     def test_slow_import_save_keeps_review_responsive_and_failure_retains_draft(self):
         app=self.app_with()
@@ -362,7 +436,7 @@ class DesktopV2Tests(unittest.TestCase):
         self.assertFalse(core.load_catalog(app.catalog)["records"])
         self.assertFalse(app.history_path.exists())
 
-    def test_daily_report_workflow_uses_ordered_steps_without_tools(self):
+    def test_manual_workflow_uses_ordered_steps_without_tools(self):
         self.root.tk.call("tk","scaling",2.67)
         app=self.app_with()
         self.root.deiconify()
@@ -370,10 +444,10 @@ class DesktopV2Tests(unittest.TestCase):
         self.assertNotIn("安装套装",labels)
         app.add_menu.invoke(labels.index("工作流程"))
         editor=next(w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel))
-        next(w for w in widgets(editor) if isinstance(w,ttk.Entry)).insert(0,"日报")
+        next(w for w in widgets(editor) if isinstance(w,ttk.Entry)).insert(0,"汇总流程")
         def button(window,label):
             return next(w for w in widgets(window) if isinstance(w,ttk.Button) and w.cget("text")==label)
-        for title,note in (("撰写日报","汇总今天完成的工作"),("收集材料","整理进度和问题"),("复核发送","核对内容后人工发送")):
+        for title,note in (("撰写汇总","汇总今天完成的工作"),("收集材料","整理进度和问题"),("复核发送","核对内容后人工发送")):
             button(editor,"添加步骤…").invoke()
             win=next(w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel) and w.title()=="添加步骤")
             next(w for w in widgets(win) if isinstance(w,ttk.Entry)).insert(0,title)
@@ -394,14 +468,14 @@ class DesktopV2Tests(unittest.TestCase):
         button(editor,"保存").invoke()
         flow,=core.load_catalog(app.catalog)["records"]
         self.assertEqual(flow["type"],"workflow")
-        self.assertEqual(flow["name"],"日报")
-        self.assertEqual([(s["id"],s["title"]) for s in flow["refs"]],[("","收集材料"),("","撰写日报"),("","复核发送")])
+        self.assertEqual(flow["name"],"汇总流程")
+        self.assertEqual([(s["id"],s["title"]) for s in flow["refs"]],[("","收集材料"),("","撰写汇总"),("","复核发送")])
         app.focus_record(flow["id"])
         self.assertIn("1. 收集材料",app.detail.get("1.0","end"))
         self.assertIn("核对内容后人工发送",app.detail.get("1.0","end"))
         app.edit_button.invoke()
         editor=next(w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel))
-        self.assertEqual(next(w for w in widgets(editor) if isinstance(w,tk.Listbox)).get(1),"2. 撰写日报")
+        self.assertEqual(next(w for w in widgets(editor) if isinstance(w,tk.Listbox)).get(1),"2. 撰写汇总")
         self.assertFalse(app.history_path.exists())
 
     def test_skill_dedupe_hides_copies_without_changing_the_catalog(self):
@@ -410,7 +484,8 @@ class DesktopV2Tests(unittest.TestCase):
         c=core.validated({"type":"skill","name":"Review","summary":"Review a contract","source":r"C:\tools\three\SKILL.md"})
         app=self.app_with([a,b,c])
         self.assertEqual(app.list.get_children(),(a["id"],c["id"]))
-        self.assertEqual(app.heading.cget("text"),"全部条目  ·  2")
+        self.assertEqual(app.heading.cget("text"),"全部条目")
+        self.assertEqual(app.result_count.cget("text"),"2 项")
         self.assertFalse(any(isinstance(w,ttk.Checkbutton) and "去重" in w.cget("text") for w in widgets(self.root)))
         app.focus_record(b["id"])
         self.assertEqual(set(app.list.get_children()),{b["id"],c["id"]})
