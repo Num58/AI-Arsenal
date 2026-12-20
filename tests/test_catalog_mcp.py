@@ -33,7 +33,7 @@ class CatalogMcpTests(unittest.TestCase):
 
     def test_stdio_catalog_and_workspace_install(self):
         with TemporaryDirectory() as tmp:
-            root=Path(tmp)
+            root=Path(tmp).resolve()
             workspace=root/"workspace"
             workspace.mkdir()
             skill_dir=root/"source"
