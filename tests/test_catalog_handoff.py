@@ -13,7 +13,7 @@ class CatalogHandoffTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        root = Path(temp.name).resolve()
         self.path = root / "data" / "catalog.json"
         self.workspace = root / "workspace"
         self.workspace.mkdir()

@@ -216,7 +216,8 @@ class DesktopV2Tests(unittest.TestCase):
         self.assertGreaterEqual(save.winfo_height(),30)
         self.assertLessEqual(save.winfo_rooty()+save.winfo_height(),win.winfo_rooty()+win.winfo_height())
 
-    def test_home_actions_fit_at_large_text_and_minimum_window(self):
+    @patch("desktop_display.work_area", return_value=(1920, 1080))
+    def test_home_actions_fit_at_large_text_and_minimum_window(self, _work_area):
         self.root.tk.call("tk","scaling",2.67)
         app=self.app_with()
         self.root.geometry("850x530")
