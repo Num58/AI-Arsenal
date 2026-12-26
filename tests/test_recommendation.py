@@ -29,6 +29,80 @@ def descendants(widget):
 
 
 class RecommendationTests(unittest.TestCase):
+    def test_review_before_delivery_keeps_plan_and_previews_handoff_prompt(self):
+        demand = ("我在整理一套测试流程：支持用例增删改查，AI 只做识别分类，人工核对后再成为正式用例。"
+                  "先说明你的理解，我确认没问题后再输出完整方案。")
+        rows = [
+            core.validated({"id": "qa-expert", "type": "role", "name": "qa-expert", "summary_zh": "制定测试策略",
+                            "content": "核对范围。"}),
+            core.validated({"id": "test-automator", "type": "role", "name": "test-automator",
+                            "summary_zh": "搭建自动化测试框架", "content": "评审接口。"}),
+            core.validated({"id": "guided-method", "type": "skill", "name": "guided-method",
+                            "summary_zh": "逐项确认范围与判定规则"}),
+            core.validated({"id": "unrelated", "type": "skill", "name": "unrelated", "summary_zh": "编写旅行计划"}),
+        ]
+        intent = {"understanding": "组合测试框架执行核对，AI 仅提出草稿，人工审核后生效。",
+                  "question": "请确认需求理解，确认后再撰写方案。", "steps": [
+                      {"title": "测试策略", "action": "核对覆盖范围和判定规则。", "terms": ["测试策略"]},
+                      {"title": "测试框架", "action": "评审适配接口和模拟数据。", "terms": ["测试框架"],
+                       "skill_terms": ["判定规则"]}]}
+        rank = {"choices": [{"id": "qa-expert", "reason": "评审覆盖与判定规则。", "steps": [1]},
+                            {"id": "test-automator", "reason": "评审适配和自动执行。", "steps": [2]}]}
+        with TemporaryDirectory() as folder:
+            root = tk.Tk()
+            try:
+                path = Path(folder) / "catalog.json"
+                core.save_catalog(core.load_catalog(path), rows, path)
+                app = App(root, folder, [])
+                app.settings["ai"] = {"base": "http://localhost:9999", "model": "fixture"}
+                app.recommend_button.invoke()
+                panel = app.recommendation
+                panel.input.insert("1.0", demand)
+                with patch("desktop_core._request", side_effect=map(json.dumps, (intent, rank))) as request:
+                    panel.primary.invoke()
+                    end = time.monotonic() + 4
+                    while (panel.job or request.call_count < 2) and time.monotonic() < end:
+                        root.update()
+                        time.sleep(.01)
+                    self.assertEqual(request.call_count, 2)
+                    sent = json.loads(request.call_args_list[1].args[2][1]["content"])
+                    self.assertTrue(sent["review_before_delivery"])
+                    self.assertIn("guided-method", [row["id"] for row in sent["candidates"]])
+                    self.assertIn("guided-method", sent["steps"][1]["candidate_ids"])
+                    self.assertNotIn("unrelated", [row["id"] for row in sent["candidates"]])
+                contents = panel.answer.get("1.0", "end")
+                for word in ("我的理解", "待确认", "需要确认", "拟议步骤与工具", "qa-expert", "test-automator"):
+                    self.assertIn(word, contents)
+                self.assertEqual(panel.primary.cget("text"), "交给客户端…")
+                handoff = panel.handoff()
+                button = lambda win, label: next(w for w in descendants(win)
+                                                if isinstance(w, ttk.Button) and w.cget("text") == label)
+                button(handoff, "预览提示词…").invoke()
+                preview = next(w for w in descendants(root)
+                               if isinstance(w, tk.Toplevel) and w.title() == "交接提示词")
+                prompt = next(w for w in descendants(preview) if isinstance(w, tk.Text)).get("1.0", "end-1c")
+                for word in ("待核对的需求理解", "等我明确确认后再撰写", "qa-expert", "test-automator",
+                             "catalog_check_plan"):
+                    self.assertIn(word, prompt)
+                button(preview, "返回").invoke()
+                button(handoff, "复制调用指令").invoke()
+                self.assertEqual(root.clipboard_get(), prompt)
+            finally:
+                root.destroy()
+
+    def test_agent_only_constraint_excludes_skill_candidates(self):
+        intent = {"understanding": "核对测试结果。", "steps": [
+            {"title": "测试执行", "action": "核对结果。", "terms": ["测试"], "skill_terms": ["核对方法"]}]}
+        role = core.validated({"id": "qa", "type": "role", "name": "qa-expert", "content": "核对测试"})
+        skill = core.validated({"id": "method", "type": "skill", "name": "guided-method", "summary_zh": "核对方法"})
+        ranking = {"choices": [{"id": "qa", "reason": "核对结果", "steps": [1]},
+                               {"id": "method", "reason": "补充方法", "steps": [1]}]}
+        with patch("desktop_core._request", side_effect=map(json.dumps, (intent, ranking))) as request:
+            result = recommend({}, "", "核对已有测试报告，不用重新执行。只推荐 Agent", [role, skill], lambda: False)
+        self.assertEqual([row["id"] for row in result["choices"]], ["qa"])
+        sent = json.loads(request.call_args_list[1].args[2][1]["content"])
+        self.assertNotIn("method", [row["id"] for row in sent["candidates"]])
+
     def test_failed_matching_keeps_visible_plan_and_retries_only_ranking(self):
         with TemporaryDirectory() as folder:
             root = tk.Tk()

@@ -325,7 +325,8 @@ class Recommendation:
                 self.handoff_versions[row["id"]] = core.entry_version(source_rows[row["id"]],self.app.data)
         self.show_result(result)
         self.app.status.set("推荐已完成")
-        self.feedback.set("等待你补充信息" if result["question"] else "")
+        self.feedback.set("待确认交付范围" if result.get("review_before_delivery") else
+                          "等待你补充信息" if result["question"] else "")
 
     def match_incomplete(self, message):
         self.show_result(self.prepared.preview, pending=True)
@@ -345,7 +346,7 @@ class Recommendation:
         if not (pending and self.job):
             self.back.pack(side="right", padx=(0, self.app.display.px(8)))
         if not pending:
-            if result["choices"] or result.get("steps"):
+            if result["choices"] or result["alternatives"] or result.get("steps"):
                 self.primary.configure(text="交给客户端…" if result["choices"] or result["alternatives"] else "复制执行步骤",
                                        command=self.handoff if result["choices"] or result["alternatives"] else self.copy)
             else:
@@ -402,12 +403,15 @@ class Recommendation:
             ("约束","、".join(result.get("constraints",())))) if value]
         if details:
             self.answer.insert("end","".join(f"{label}：{value}\n" for label,value in details)+"\n")
+        review_first = result.get("review_before_delivery")
+        if review_first:
+            section("待确认", "请先核对需求理解和工具建议。确认后再撰写或交付最终产物。")
         if result["question"]:
             section("需要确认", result["question"])
         elif not self.pending and not choices and not steps:
             section("暂无合适的首选", "目录里没有找到足够匹配的工具。")
         if steps:
-            self.answer.insert("end", "按意图执行\n", "heading")
+            self.answer.insert("end", ("拟议步骤与工具" if review_first else "按意图执行") + "\n", "heading")
             for step in steps:
                 number = step["number"]
                 self.answer.mark_set(f"plan_step_{number}", "end-1c")
@@ -875,6 +879,35 @@ class Recommendation:
                                               command=copy_selected),"copy")
         button.pack(side="right",padx=(0,8))
 
+        def preview_selected():
+            wanted = sorted((row for row in rows if row["id"] in selected),
+                            key=lambda row: min(map(int,self.choice_steps.get(row["id"], (999,)))))
+            if not recheck() or any(checks[row["id"]]["status"]=="missing" for row in wanted):
+                return
+            prompt = self.handoff_prompt(wanted, manifest=[expected[row["id"]] for row in wanted])
+            preview, area = self.app.dialog("交接提示词")
+            self.app.display.size(preview, 730, 530, (530, 380))
+            area.columnconfigure(0, weight=1)
+            area.rowconfigure(0, weight=1)
+            frame = ttk.Frame(area)
+            frame.grid(row=0,column=0,sticky="nsew")
+            content = self.app.text_widget(frame, 16, border=0)
+            self.app.scrolled(frame,content)
+            content.insert("1.0",prompt)
+            content.configure(state="disabled")
+            def close_preview(_event=None):
+                preview.destroy()
+                win.grab_set()
+                preview_button.focus_set()
+
+            preview.bind("<Escape>", close_preview)
+            preview.protocol("WM_DELETE_WINDOW", close_preview)
+            ttk.Button(area,text="返回",command=close_preview).grid(row=1,column=0,sticky="e",pady=(8,0))
+            content.focus_set()
+
+        preview_button = ttk.Button(footer,text="预览提示词…",command=preview_selected)
+        preview_button.pack(side="right",padx=(0,8))
+
         def accept_version():
             iid = table.focus()
             if iid not in checks or checks[iid]["status"]!="changed":
@@ -978,13 +1011,23 @@ class Recommendation:
         if any(step.get("constraint_pending") for step in self.result.get("steps",())):
             self.feedback.set("请先确认受需求修订影响的步骤，再复制方案。")
             return
+        self.frame.clipboard_clear()
+        self.frame.clipboard_append(self.handoff_prompt(selected, manifest=manifest))
+        self.feedback.set("已复制调用指令，可粘贴到 Codex 或 Copilot。")
+
+    def handoff_prompt(self, selected, *, manifest=None):
         demand=self.demand
+        intent=engine.redacted_intent(self.result)
+        understood=core.redact(self.result.get("understanding",""))
         if self.result.get("intent_confirmed"):
-            intent=engine.redacted_intent(self.result)
             demand+=("\n\n最后确认的需求（以此为准）："
                      f"\n目标：{intent['goal'] or '未单独指定'}"
                      f"\n平台：{'；'.join(intent['platforms']) or '未指定'}"
                      f"\n约束：{'；'.join(intent['constraints']) or '无额外约束'}")
-        self.frame.clipboard_clear()
-        self.frame.clipboard_append(engine.invocation(demand, selected, self.selected_steps(selected),manifest=manifest))
-        self.feedback.set("已复制调用指令，可粘贴到 Codex 或 Copilot。")
+        elif understood:
+            review = [understood]
+            review.extend(f"{label}：{value}" for label, value in (
+                ("目标",intent["goal"]), ("指定平台","、".join(intent["platforms"])),
+                ("约束","、".join(intent["constraints"]))) if value)
+            demand+="\n\n待核对的需求理解（以原始需求为准）：\n"+"\n".join(review)
+        return engine.invocation(demand, selected, self.selected_steps(selected),manifest=manifest)
